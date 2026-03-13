@@ -1,78 +1,155 @@
 use eframe::egui::{self, Align2, Color32, PointerButton, RichText, Stroke, TextStyle};
-use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotResponse, Points, VLine};
+use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotResponse};
 use mzdata::{meta::MSDataFileMetadata, spectrum::SpectrumLike};
 
-use crate::domain::{LoadedRun, MzRange, TicTraceKind};
-use crate::gui::{ChromatogramMode, HorizontalDragState, PlotZoomState, XicState};
+use crate::domain::{MzRange, TicTraceKind};
+use crate::gui::{
+    ChromatogramMode, HorizontalDragState, PlotZoomState, RunDisplayMode, RunWorkspace, XicState,
+};
 
-pub fn scan_sidebar(
-    ui: &mut egui::Ui,
-    run: &LoadedRun,
-    selected_scan_ordinal: usize,
-) -> Option<usize> {
-    let mut next_selection = None;
+const RUN_COLORS: [Color32; 8] = [
+    Color32::from_rgb(18, 124, 168),
+    Color32::from_rgb(214, 137, 16),
+    Color32::from_rgb(196, 74, 41),
+    Color32::from_rgb(62, 145, 77),
+    Color32::from_rgb(145, 95, 168),
+    Color32::from_rgb(198, 187, 35),
+    Color32::from_rgb(72, 78, 160),
+    Color32::from_rgb(194, 96, 140),
+];
 
-    ui.heading("Run Summary");
-    ui.label(format!("Source file: {}", run.source_name()));
-    ui.label(format!("Total scans: {}", run.metrics.total_scans));
-    ui.label(format!("MS1 scans: {}", run.metrics.ms1_scans));
-    ui.label(format!("MSn scans: {}", run.metrics.msn_scans));
-    ui.label(format!(
-        "Native TIC in file: {}",
-        if run.chromatogram.is_some() {
-            "yes"
-        } else {
-            "no"
-        }
-    ));
-    if let Some((rt_min, rt_max)) = run.metrics.rt_range_minutes {
-        ui.label(format!("RT range: {:.2} - {:.2} min", rt_min, rt_max));
+struct RunTrace {
+    run_index: usize,
+    label: String,
+    color: Color32,
+    scan_ordinals: Vec<usize>,
+    raw_points: Vec<[f64; 2]>,
+    plot_points: Vec<[f64; 2]>,
+    selected_plot_point: Option<[f64; 2]>,
+    baseline_y: f64,
+    is_active: bool,
+}
+
+pub fn run_sidebar(ui: &mut egui::Ui, runs: &mut Vec<RunWorkspace>, active_run_index: &mut usize) {
+    ui.heading("Runs");
+    if runs.is_empty() {
+        ui.label("No runs loaded.");
+        return;
     }
-    if let Some(run_id) = run
+
+    let mut remove_index = None;
+    egui::ScrollArea::vertical()
+        .max_height(180.0)
+        .show(ui, |ui| {
+            for (index, workspace) in runs.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let label = format!(
+                        "{}  ({})",
+                        workspace.run.display_name, workspace.run.metrics.total_scans
+                    );
+                    if ui
+                        .selectable_label(index == *active_run_index, label)
+                        .clicked()
+                    {
+                        *active_run_index = index;
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        remove_index = Some(index);
+                    }
+                });
+            }
+        });
+
+    if let Some(index) = remove_index {
+        runs.remove(index);
+        if runs.is_empty() {
+            *active_run_index = 0;
+            return;
+        }
+        if *active_run_index > index {
+            *active_run_index -= 1;
+        } else if *active_run_index >= runs.len() {
+            *active_run_index = runs.len().saturating_sub(1);
+        }
+    }
+
+    let Some(workspace) = runs.get_mut(*active_run_index) else {
+        return;
+    };
+    let source_name = workspace.run.source_name().to_owned();
+    let total_scans = workspace.run.metrics.total_scans;
+    let ms1_scans = workspace.run.metrics.ms1_scans;
+    let msn_scans = workspace.run.metrics.msn_scans;
+    let has_native_tic = workspace.run.chromatogram.is_some();
+    let rt_range_minutes = workspace.run.metrics.rt_range_minutes;
+    let run_id = workspace
+        .run
         .metadata
         .run_description()
         .and_then(|run_description| run_description.id.as_deref())
-    {
+        .map(str::to_owned);
+    let scan_rows = workspace
+        .run
+        .scans
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, scan)| {
+            let summary = workspace.run.scan_summary(ordinal)?;
+            Some((
+                ordinal,
+                format!(
+                    "#{:04}  MS{}  {:.2} min  TIC {:.2e}",
+                    ordinal,
+                    scan.ms_level(),
+                    scan.start_time(),
+                    summary.tic
+                ),
+            ))
+        })
+        .collect::<Vec<_>>();
+
+    ui.separator();
+    ui.heading("Active Run");
+    ui.label(format!("Source file: {}", source_name));
+    ui.label(format!("Total scans: {}", total_scans));
+    ui.label(format!("MS1 scans: {}", ms1_scans));
+    ui.label(format!("MSn scans: {}", msn_scans));
+    ui.label(format!(
+        "Native TIC in file: {}",
+        if has_native_tic { "yes" } else { "no" }
+    ));
+    if let Some((rt_min, rt_max)) = rt_range_minutes {
+        ui.label(format!("RT range: {:.2} - {:.2} min", rt_min, rt_max));
+    }
+    if let Some(run_id) = run_id {
         ui.label(format!("Run ID: {}", run_id));
     }
 
     ui.separator();
     ui.heading("Scans");
-
     egui::ScrollArea::vertical().show(ui, |ui| {
-        for (ordinal, scan) in run.scans.iter().enumerate() {
-            let summary = run
-                .scan_summary(ordinal)
-                .expect("scan and summary vectors must stay aligned");
-            let label = format!(
-                "#{:04}  MS{}  {:.2} min  TIC {:.2e}",
-                ordinal,
-                scan.ms_level(),
-                scan.start_time(),
-                summary.tic
-            );
+        for (ordinal, label) in &scan_rows {
             if ui
-                .selectable_label(ordinal == selected_scan_ordinal, label)
+                .selectable_label(*ordinal == workspace.selected_scan_ordinal, label)
                 .clicked()
             {
-                next_selection = Some(ordinal);
+                workspace.set_selected_scan(*ordinal);
             }
         }
     });
-
-    next_selection
 }
 
 pub fn chromatogram_panel(
     ui: &mut egui::Ui,
-    run: &LoadedRun,
-    selected_scan_ordinal: usize,
+    runs: &mut [RunWorkspace],
+    active_run_index: &mut usize,
     chromatogram_mode: &mut ChromatogramMode,
     tic_trace_kind: &mut TicTraceKind,
+    run_display_mode: RunDisplayMode,
     show_grid: bool,
     zoom_state: &mut PlotZoomState,
     xic_state: &mut XicState,
-) -> Option<usize> {
+) {
     ui.heading("Chromatogram");
     ui.horizontal(|ui| {
         ui.label("Trace:");
@@ -99,6 +176,8 @@ pub fn chromatogram_panel(
             TicTraceKind::Ms1Only,
             TicTraceKind::Ms1Only.label(),
         );
+        ui.separator();
+        ui.label(format!("Display: {}", run_display_mode.label()));
     });
 
     if *chromatogram_mode == ChromatogramMode::Xic {
@@ -114,7 +193,7 @@ pub fn chromatogram_panel(
                     egui::TextEdit::singleline(&mut xic_state.range_max_input).desired_width(90.0),
                 );
                 if ui.button("Apply range").clicked() {
-                    match xic_state.apply_range_inputs(run, *tic_trace_kind) {
+                    match xic_state.apply_range_inputs() {
                         Ok(()) => zoom_state.bounds = None,
                         Err(err) => xic_state.error = Some(err),
                     }
@@ -131,14 +210,14 @@ pub fn chromatogram_panel(
                 ui.label("ppm");
                 ui.add(egui::TextEdit::singleline(&mut xic_state.ppm_input).desired_width(60.0));
                 if ui.button("Apply mass ± ppm").clicked() {
-                    match xic_state.apply_center_ppm_inputs(run, *tic_trace_kind) {
+                    match xic_state.apply_center_ppm_inputs() {
                         Ok(()) => zoom_state.bounds = None,
                         Err(err) => xic_state.error = Some(err),
                     }
                 }
             });
-            if let Some(trace) = &xic_state.trace {
-                ui.label(format!("Active XIC: {}", trace.label()));
+            if let Some(window) = xic_state.window {
+                ui.label(format!("Active XIC: {}", window.label()));
             } else {
                 ui.label("No active XIC. Enter a range or Shift-drag in the spectrum.");
             }
@@ -147,40 +226,37 @@ pub fn chromatogram_panel(
             }
         });
     }
-    ui.label("Click to select a scan. Drag a rectangle to zoom. Double-click to reset.");
+    ui.label(
+        "Click the nearest trace point to select its scan. Drag a rectangle to zoom. Double-click to reset.",
+    );
 
-    let (trace_label, line_points, selected_point) = match *chromatogram_mode {
-        ChromatogramMode::Tic => {
-            let selected_scan = run.scan(selected_scan_ordinal);
-            let selected_point = selected_scan.and_then(|scan| {
-                let summary = run
-                    .scan_summary(selected_scan_ordinal)
-                    .expect("scan and summary vectors must stay aligned");
-                if run.includes_scan_in_tic(*tic_trace_kind, selected_scan_ordinal) {
-                    Some([scan.start_time(), f64::from(summary.tic)])
-                } else {
-                    None
-                }
-            });
-            (
-                format!("{} TIC", tic_trace_kind.label()),
-                run.tic_points(*tic_trace_kind),
-                selected_point,
-            )
-        }
-        ChromatogramMode::Xic => {
-            let trace = xic_state.trace.as_ref();
-            (
-                trace
-                    .map(|trace| trace.label())
-                    .unwrap_or_else(|| "XIC".to_owned()),
-                trace.map(|trace| trace.points.clone()).unwrap_or_default(),
-                trace.and_then(|trace| trace.point_for_scan(selected_scan_ordinal)),
-            )
-        }
-    };
+    let traces = build_run_traces(
+        runs,
+        *active_run_index,
+        *chromatogram_mode,
+        *tic_trace_kind,
+        run_display_mode,
+        xic_state.window,
+    );
 
-    let full_bounds = points_bounds(&line_points, true);
+    let active_trace = traces.iter().find(|trace| trace.is_active);
+    let selected_rt_marker = runs.get(*active_run_index).and_then(|active_workspace| {
+        let scan = active_workspace
+            .run
+            .scan(active_workspace.selected_scan_ordinal)?;
+        let trace = active_trace?;
+        let point = trace.selected_plot_point?;
+        Some((
+            scan.start_time(),
+            PlotPoint::new(point[0], point[1]),
+            trace.color,
+        ))
+    });
+    let all_plot_points = traces
+        .iter()
+        .flat_map(|trace| trace.plot_points.iter().copied())
+        .collect::<Vec<_>>();
+    let full_bounds = points_bounds(&all_plot_points, true);
     let zoom_bounds = zoom_state.bounds.or(full_bounds);
     let plot_height = ui.available_height().max(180.0);
     let plot_response = locked_zoom_plot("chromatogram_plot", plot_height, show_grid)
@@ -193,45 +269,35 @@ pub fn chromatogram_panel(
                 plot_ui.set_auto_bounds(true);
             }
 
-            if !line_points.is_empty() {
+            for trace in &traces {
+                if trace.plot_points.is_empty() {
+                    continue;
+                }
+
                 plot_ui.line(
-                    Line::new(trace_label.clone(), line_points.clone())
+                    Line::new(trace.label.clone(), trace.plot_points.clone())
                         .allow_hover(false)
-                        .color(Color32::from_rgb(18, 124, 168)),
-                );
-            }
-
-            if let Some(scan) = run.scan(selected_scan_ordinal) {
-                plot_ui.vline(
-                    VLine::new("Selected RT", scan.start_time())
-                        .allow_hover(false)
-                        .color(Color32::from_rgb(196, 74, 41))
-                        .width(2.0),
-                );
-            }
-
-            if let Some(point) = selected_point {
-                plot_ui.points(
-                    Points::new("Selected scan", vec![point])
-                        .allow_hover(false)
-                        .color(Color32::from_rgb(196, 74, 41))
-                        .radius(4.5),
+                        .width(if trace.is_active { 2.5 } else { 1.5 })
+                        .color(trace.color),
                 );
             }
         });
 
-    if let Some(pointer) = plot_response
-        .response
-        .hover_pos()
-        .map(|position| plot_response.transform.value_from_position(position))
-        && let Some(point) = nearest_trace_point(&line_points, pointer.x)
+    if let Some((rt, point, color)) = selected_rt_marker {
+        paint_selected_chromatogram_marker(ui, &plot_response.transform, rt, point, color);
+    }
+
+    if let Some(pointer) = plot_response.response.hover_pos()
+        && let Some((trace, index)) = nearest_visible_trace_point(&traces, &plot_response, pointer)
     {
+        let raw_point = trace.raw_points[index];
+        let plot_point = trace.plot_points[index];
         paint_data_label(
             ui,
             &plot_response,
-            PlotPoint::new(point[0], point[1]),
-            format!("RT: {:.3} min\nI: {:.3e}", point[0], point[1]),
-            Color32::from_rgb(18, 124, 168),
+            PlotPoint::new(plot_point[0], plot_point[1]),
+            format!("RT: {:.3} min\nI: {:.3e}", raw_point[0], raw_point[1]),
+            trace.color,
         );
     }
 
@@ -240,21 +306,26 @@ pub fn chromatogram_panel(
         &plot_response,
         zoom_state,
         PointerButton::Primary,
-        |min_x, max_x| trace_bounds_for_x_range(&line_points, min_x, max_x, true),
+        |min_x, max_x| traces_bounds_for_x_range(&traces, min_x, max_x),
     );
 
-    interaction.clicked_data_point.and_then(|pointer| {
-        (!interaction.zoom_applied)
-            .then(|| run.nearest_scan_ordinal_for_rt(pointer.x, *tic_trace_kind))
-            .flatten()
-    })
+    if let Some(pointer_pos) = interaction.clicked_pointer_position
+        && !interaction.zoom_applied
+        && let Some((trace, point_index)) =
+            nearest_visible_trace_point(&traces, &plot_response, pointer_pos)
+        && let Some(next_selection) = trace.scan_ordinals.get(point_index).copied()
+    {
+        *active_run_index = trace.run_index;
+        if let Some(active_workspace) = runs.get_mut(*active_run_index) {
+            active_workspace.set_selected_scan(next_selection);
+        }
+    }
 }
 
 pub fn spectrum_panel(
     ui: &mut egui::Ui,
-    run: &LoadedRun,
-    selected_scan_ordinal: usize,
-    zoom_state: &mut PlotZoomState,
+    workspace: &mut RunWorkspace,
+    run_index: usize,
     chromatogram_mode: &mut ChromatogramMode,
     tic_trace_kind: TicTraceKind,
     show_grid: bool,
@@ -264,22 +335,26 @@ pub fn spectrum_panel(
     ui.separator();
     ui.add_space(8.0);
 
-    let Some(scan) = run.scan(selected_scan_ordinal) else {
+    let Some(scan) = workspace.run.scan(workspace.selected_scan_ordinal) else {
         ui.label("No scan selected.");
         return;
     };
-    let summary = run
-        .scan_summary(selected_scan_ordinal)
+    let summary = workspace
+        .run
+        .scan_summary(workspace.selected_scan_ordinal)
         .expect("scan and summary vectors must stay aligned");
 
     ui.heading("Spectrum");
-    ui.label(RichText::new(scan_summary(selected_scan_ordinal, scan, summary)).monospace());
+    ui.label(
+        RichText::new(scan_summary(workspace.selected_scan_ordinal, scan, summary)).monospace(),
+    );
     ui.label(
         "Drag to zoom. Shift-drag horizontally to define an XIC window. Double-click to reset.",
     );
 
+    let spectrum_color = run_color(run_index);
     let full_bounds = spectrum_bounds(scan);
-    let zoom_bounds = zoom_state.bounds.or(full_bounds);
+    let zoom_bounds = workspace.spectrum_zoom.bounds.or(full_bounds);
     let plot_height = ui.available_height().max(180.0);
     let plot_response =
         locked_zoom_plot("spectrum_plot", plot_height, show_grid).show(ui, |plot_ui| {
@@ -291,10 +366,11 @@ pub fn spectrum_panel(
             }
         });
 
-    if let Some(trace) = &xic_state.trace {
-        paint_active_mass_window(ui, &plot_response, trace.window);
+    if let Some(window) = xic_state.window {
+        paint_active_mass_window(ui, &plot_response, window);
     }
-    paint_spectrum_sticks(ui, &plot_response, scan);
+    paint_spectrum_sticks(ui, &plot_response, scan, spectrum_color);
+
     if let Some(pointer) = plot_response
         .response
         .hover_pos()
@@ -311,14 +387,15 @@ pub fn spectrum_panel(
                 &plot_response,
                 PlotPoint::new(mz, intensity),
                 format!("m/z: {:.5}\nI: {:.3e}", mz, intensity),
-                Color32::from_rgb(42, 157, 143),
+                spectrum_color,
             );
         }
     }
+
     if let Some(window) =
         handle_horizontal_mass_range_selection(ui, &plot_response, &mut xic_state.drag_state)
     {
-        xic_state.activate_window(run, tic_trace_kind, window);
+        xic_state.activate_window(window);
         *chromatogram_mode = ChromatogramMode::Xic;
     }
 
@@ -328,11 +405,114 @@ pub fn spectrum_panel(
         let _ = handle_manual_plot_interaction(
             ui,
             &plot_response,
-            zoom_state,
+            &mut workspace.spectrum_zoom,
             PointerButton::Primary,
             |min_x, max_x| spectrum_bounds_for_x_range(scan, min_x, max_x),
         );
     }
+
+    let _ = tic_trace_kind;
+}
+
+fn build_run_traces(
+    runs: &[RunWorkspace],
+    active_run_index: usize,
+    chromatogram_mode: ChromatogramMode,
+    tic_trace_kind: TicTraceKind,
+    run_display_mode: RunDisplayMode,
+    xic_window: Option<MzRange>,
+) -> Vec<RunTrace> {
+    let mut traces = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, workspace)| workspace.visible)
+        .map(|(index, workspace)| {
+            let color = run_color(index);
+            let is_active = index == active_run_index;
+
+            let (raw_points, scan_ordinals, selected_plot_point) = match chromatogram_mode {
+                ChromatogramMode::Tic => {
+                    let (raw_points, scan_ordinals) = match tic_trace_kind {
+                        TicTraceKind::AllScans => (
+                            workspace.run.tic_points(tic_trace_kind),
+                            (0..workspace.run.scans.len()).collect(),
+                        ),
+                        TicTraceKind::Ms1Only => (
+                            workspace.run.tic_points(tic_trace_kind),
+                            workspace.run.ms1_scan_ordinals.clone(),
+                        ),
+                    };
+                    let selected = workspace
+                        .run
+                        .scan(workspace.selected_scan_ordinal)
+                        .and_then(|scan| {
+                            let summary = workspace
+                                .run
+                                .scan_summary(workspace.selected_scan_ordinal)?;
+                            workspace
+                                .run
+                                .includes_scan_in_tic(
+                                    tic_trace_kind,
+                                    workspace.selected_scan_ordinal,
+                                )
+                                .then_some([scan.start_time(), f64::from(summary.tic)])
+                        });
+                    (raw_points, scan_ordinals, selected)
+                }
+                ChromatogramMode::Xic => {
+                    if let Some(window) = xic_window {
+                        let trace = workspace
+                            .run
+                            .extract_base_peak_chromatogram(tic_trace_kind, window);
+                        let selected_plot_point =
+                            trace.point_for_scan(workspace.selected_scan_ordinal);
+                        (trace.points, trace.scan_ordinals, selected_plot_point)
+                    } else {
+                        (Vec::new(), Vec::new(), None)
+                    }
+                }
+            };
+
+            RunTrace {
+                run_index: index,
+                label: workspace.run.display_name.clone(),
+                color,
+                scan_ordinals,
+                raw_points,
+                plot_points: Vec::new(),
+                selected_plot_point,
+                baseline_y: 0.0,
+                is_active,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let mut offset = 0.0_f64;
+    for trace in &mut traces {
+        if run_display_mode == RunDisplayMode::Stacked {
+            trace.baseline_y = offset;
+        }
+
+        trace.plot_points = trace
+            .raw_points
+            .iter()
+            .map(|point| [point[0], point[1] + trace.baseline_y])
+            .collect();
+        trace.selected_plot_point = trace
+            .selected_plot_point
+            .map(|point| [point[0], point[1] + trace.baseline_y]);
+
+        if run_display_mode == RunDisplayMode::Stacked {
+            let max_y = trace
+                .raw_points
+                .iter()
+                .fold(0.0_f64, |acc, point| acc.max(point[1]));
+            let gap = max_y.max(1.0) * 0.15;
+            offset += max_y + gap;
+        }
+    }
+
+    traces
 }
 
 fn scan_summary(
@@ -372,6 +552,7 @@ fn paint_spectrum_sticks(
     ui: &mut egui::Ui,
     plot_response: &PlotResponse<()>,
     scan: &mzdata::spectrum::Spectrum,
+    color: Color32,
 ) {
     let transform = &plot_response.transform;
     let bounds = transform.bounds();
@@ -379,7 +560,7 @@ fn paint_spectrum_sticks(
     let max_mz = bounds.max()[0];
     let max_intensity = bounds.max()[1];
     let painter = ui.painter().with_clip_rect(*transform.frame());
-    let stroke = Stroke::new(1.8, Color32::from_rgb(42, 157, 143));
+    let stroke = Stroke::new(1.8, color);
 
     for peak in scan.peaks().iter() {
         let intensity = f64::from(peak.intensity);
@@ -425,11 +606,13 @@ fn paint_data_label<R>(
         (false, true) => Align2::LEFT_TOP,
         (false, false) => Align2::LEFT_BOTTOM,
     };
+
     let galley = painter.layout_no_wrap(text, font_id, text_color);
     let rect = anchor.anchor_size(
         egui::pos2(screen_pos.x + x_offset, screen_pos.y + y_offset),
         galley.size(),
     );
+
     painter.circle_filled(screen_pos, 3.5, color);
     painter.rect_filled(
         rect.expand(4.0),
@@ -437,6 +620,26 @@ fn paint_data_label<R>(
         ui.style().visuals.extreme_bg_color.gamma_multiply(0.75),
     );
     painter.galley(rect.min, galley, text_color);
+}
+
+fn paint_selected_chromatogram_marker(
+    ui: &mut egui::Ui,
+    transform: &egui_plot::PlotTransform,
+    rt: f64,
+    selected_point: PlotPoint,
+    color: Color32,
+) {
+    let frame = *transform.frame();
+    let painter = ui.painter().with_clip_rect(frame);
+    let top = egui::pos2(
+        transform
+            .position_from_point(&PlotPoint::new(rt, transform.bounds().max()[1]))
+            .x,
+        frame.top(),
+    );
+    let bottom = egui::pos2(top.x, frame.bottom());
+    painter.line_segment([top, bottom], Stroke::new(2.0, color));
+    painter.circle_filled(transform.position_from_point(&selected_point), 4.5, color);
 }
 
 fn paint_active_mass_window(ui: &mut egui::Ui, plot_response: &PlotResponse<()>, window: MzRange) {
@@ -481,6 +684,7 @@ fn paint_active_mass_window(ui: &mut egui::Ui, plot_response: &PlotResponse<()>,
 struct PlotInteraction {
     zoom_applied: bool,
     clicked_data_point: Option<PlotPoint>,
+    clicked_pointer_position: Option<egui::Pos2>,
 }
 
 fn handle_manual_plot_interaction<R>(
@@ -515,10 +719,9 @@ fn handle_manual_plot_interaction<R>(
         if let Some(pointer) = ui
             .input(|input| input.pointer.latest_pos())
             .map(clamp_to_plot)
+            && zoom_state.drag_start.is_some()
         {
-            if zoom_state.drag_start.is_some() {
-                zoom_state.drag_current = Some(pointer);
-            }
+            zoom_state.drag_current = Some(pointer);
         }
     }
 
@@ -537,6 +740,7 @@ fn handle_manual_plot_interaction<R>(
             } else {
                 interaction.clicked_data_point =
                     Some(plot_response.transform.value_from_position(current));
+                interaction.clicked_pointer_position = Some(current);
             }
         }
     }
@@ -550,12 +754,12 @@ fn handle_manual_plot_interaction<R>(
                 painter.rect_filled(
                     selection_rect,
                     0.0,
-                    egui::Color32::from_rgba_unmultiplied(50, 120, 220, 30),
+                    Color32::from_rgba_unmultiplied(50, 120, 220, 30),
                 );
                 painter.rect_stroke(
                     selection_rect,
                     0.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(50, 120, 220)),
+                    Stroke::new(1.0, Color32::from_rgb(50, 120, 220)),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -568,6 +772,10 @@ fn handle_manual_plot_interaction<R>(
             .interact_pointer_pos()
             .filter(|pointer| frame.contains(*pointer))
             .map(|pointer| plot_response.transform.value_from_position(pointer));
+        interaction.clicked_pointer_position = plot_response
+            .response
+            .interact_pointer_pos()
+            .filter(|pointer| frame.contains(*pointer));
     }
 
     if plot_response.response.double_clicked() {
@@ -575,6 +783,7 @@ fn handle_manual_plot_interaction<R>(
         zoom_state.drag_start = None;
         zoom_state.drag_current = None;
         interaction.clicked_data_point = None;
+        interaction.clicked_pointer_position = None;
         ui.ctx().request_repaint();
     }
 
@@ -681,20 +890,6 @@ fn points_bounds(points: &[[f64; 2]], include_zero_y: bool) -> Option<PlotBounds
     ))
 }
 
-fn nearest_trace_point(points: &[[f64; 2]], target_x: f64) -> Option<[f64; 2]> {
-    points
-        .iter()
-        .copied()
-        .min_by(|a, b| (a[0] - target_x).abs().total_cmp(&(b[0] - target_x).abs()))
-}
-
-fn nearest_spectrum_peak(peaks: &[(f64, f64)], target_mz: f64) -> Option<(f64, f64)> {
-    peaks
-        .iter()
-        .copied()
-        .min_by(|a, b| (a.0 - target_mz).abs().total_cmp(&(b.0 - target_mz).abs()))
-}
-
 fn spectrum_bounds(scan: &mzdata::spectrum::Spectrum) -> Option<PlotBounds> {
     let peaks = scan.peaks();
     let min_mz = peaks.get(0)?.mz;
@@ -757,7 +952,7 @@ fn trace_bounds_for_x_range(
     points: &[[f64; 2]],
     min_x: f64,
     max_x: f64,
-    include_zero_y: bool,
+    baseline_y: f64,
 ) -> Option<PlotBounds> {
     let (trace_min_x, trace_max_x, trace_max_y) = trace_extents(points)?;
     let min_x = min_x.max(trace_min_x);
@@ -766,7 +961,7 @@ fn trace_bounds_for_x_range(
         return None;
     }
 
-    let mut max_y = 0.0_f64;
+    let mut max_y = baseline_y;
     let mut found = false;
 
     for window in points.windows(2) {
@@ -799,21 +994,41 @@ fn trace_bounds_for_x_range(
         max_y = trace_max_y;
     }
 
-    let y_min = if include_zero_y { 0.0 } else { max_y };
     let x_padding = axis_padding(min_x, max_x, 0.01, 0.01);
-    let y_padding = axis_padding(y_min, max_y, 0.08, 1.0);
+    let y_padding = axis_padding(baseline_y, max_y, 0.08, 1.0);
 
     Some(PlotBounds::from_min_max(
-        [
-            min_x - x_padding,
-            if include_zero_y {
-                0.0
-            } else {
-                y_min - y_padding
-            },
-        ],
+        [min_x - x_padding, baseline_y],
         [max_x + x_padding, max_y + y_padding],
     ))
+}
+
+fn traces_bounds_for_x_range(traces: &[RunTrace], min_x: f64, max_x: f64) -> Option<PlotBounds> {
+    let mut combined_bounds: Option<PlotBounds> = None;
+
+    for trace in traces {
+        let Some(bounds) =
+            trace_bounds_for_x_range(&trace.plot_points, min_x, max_x, trace.baseline_y)
+        else {
+            continue;
+        };
+
+        combined_bounds = Some(match combined_bounds {
+            Some(current) => PlotBounds::from_min_max(
+                [
+                    current.min()[0].min(bounds.min()[0]),
+                    current.min()[1].min(bounds.min()[1]),
+                ],
+                [
+                    current.max()[0].max(bounds.max()[0]),
+                    current.max()[1].max(bounds.max()[1]),
+                ],
+            ),
+            None => bounds,
+        });
+    }
+
+    combined_bounds
 }
 
 fn spectrum_bounds_for_x_range(
@@ -855,6 +1070,37 @@ fn spectrum_bounds_for_x_range(
     ))
 }
 
+fn nearest_visible_trace_point<'a, R>(
+    traces: &'a [RunTrace],
+    plot_response: &PlotResponse<R>,
+    pointer_pos: egui::Pos2,
+) -> Option<(&'a RunTrace, usize)> {
+    traces
+        .iter()
+        .filter(|trace| !trace.plot_points.is_empty())
+        .flat_map(|trace| {
+            trace
+                .plot_points
+                .iter()
+                .enumerate()
+                .map(move |(index, point)| {
+                    let screen_pos = plot_response
+                        .transform
+                        .position_from_point(&PlotPoint::new(point[0], point[1]));
+                    (trace, index, screen_pos.distance(pointer_pos))
+                })
+        })
+        .min_by(|(_, _, distance_a), (_, _, distance_b)| distance_a.total_cmp(distance_b))
+        .map(|(trace, index, _)| (trace, index))
+}
+
+fn nearest_spectrum_peak(peaks: &[(f64, f64)], target_mz: f64) -> Option<(f64, f64)> {
+    peaks
+        .iter()
+        .copied()
+        .min_by(|a, b| (a.0 - target_mz).abs().total_cmp(&(b.0 - target_mz).abs()))
+}
+
 fn trace_extents(points: &[[f64; 2]]) -> Option<(f64, f64, f64)> {
     let first = points.first()?;
     let mut min_x = first[0];
@@ -881,6 +1127,10 @@ fn interpolate_y_at_x(left: &[f64; 2], right: &[f64; 2], x: f64) -> Option<f64> 
     }
     let t = (x - x0) / (x1 - x0);
     Some(left[1] + (right[1] - left[1]) * t)
+}
+
+fn run_color(run_index: usize) -> Color32 {
+    RUN_COLORS[run_index % RUN_COLORS.len()]
 }
 
 fn axis_padding(min: f64, max: f64, fraction: f64, fallback: f64) -> f64 {

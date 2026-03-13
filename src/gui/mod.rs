@@ -1,13 +1,14 @@
 mod panels;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
+use egui_file_dialog::FileDialog;
 use egui_plot::PlotBounds;
 use mzpeaks::Tolerance;
 
 use crate::data::mzml::load_run_from_path;
-use crate::domain::{ExtractedIonChromatogram, LoadedRun, MzRange, TicTraceKind};
+use crate::domain::{LoadedRun, MzRange, TicTraceKind};
 
 #[derive(Default)]
 pub(crate) struct PlotZoomState {
@@ -37,8 +38,23 @@ impl ChromatogramMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RunDisplayMode {
+    Overlay,
+    Stacked,
+}
+
+impl RunDisplayMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overlay => "Overlay",
+            Self::Stacked => "Stacked",
+        }
+    }
+}
+
 pub(crate) struct XicState {
-    pub trace: Option<ExtractedIonChromatogram>,
+    pub window: Option<MzRange>,
     pub range_min_input: String,
     pub range_max_input: String,
     pub center_input: String,
@@ -50,7 +66,7 @@ pub(crate) struct XicState {
 impl Default for XicState {
     fn default() -> Self {
         Self {
-            trace: None,
+            window: None,
             range_min_input: String::new(),
             range_max_input: String::new(),
             center_input: String::new(),
@@ -62,16 +78,8 @@ impl Default for XicState {
 }
 
 impl XicState {
-    pub fn sync_with_scan_kind(&mut self, run: &LoadedRun, kind: TicTraceKind) {
-        if let Some(trace) = &self.trace
-            && trace.scan_kind != kind
-        {
-            self.trace = Some(run.extract_base_peak_chromatogram(kind, trace.window));
-        }
-    }
-
-    pub fn activate_window(&mut self, run: &LoadedRun, kind: TicTraceKind, window: MzRange) {
-        self.trace = Some(run.extract_base_peak_chromatogram(kind, window));
+    pub fn activate_window(&mut self, window: MzRange) {
+        self.window = Some(window);
         self.range_min_input = format!("{:.6}", window.min_mz);
         self.range_max_input = format!("{:.6}", window.max_mz);
         self.center_input = format!("{:.6}", window.center());
@@ -79,34 +87,26 @@ impl XicState {
     }
 
     pub fn clear(&mut self) {
-        self.trace = None;
+        self.window = None;
         self.error = None;
         self.drag_state = HorizontalDragState::default();
     }
 
-    pub fn apply_range_inputs(
-        &mut self,
-        run: &LoadedRun,
-        kind: TicTraceKind,
-    ) -> Result<(), String> {
+    pub fn apply_range_inputs(&mut self) -> Result<(), String> {
         let min_mz = parse_f64(&self.range_min_input, "m/z min")?;
         let max_mz = parse_f64(&self.range_max_input, "m/z max")?;
         let window = MzRange::new(min_mz, max_mz)
             .ok_or_else(|| "m/z range must have a positive width".to_owned())?;
-        self.activate_window(run, kind, window);
+        self.activate_window(window);
         Ok(())
     }
 
-    pub fn apply_center_ppm_inputs(
-        &mut self,
-        run: &LoadedRun,
-        kind: TicTraceKind,
-    ) -> Result<(), String> {
+    pub fn apply_center_ppm_inputs(&mut self) -> Result<(), String> {
         let center = parse_f64(&self.center_input, "center m/z")?;
         let ppm = parse_positive_f64(&self.ppm_input, "ppm")?;
         let window = MzRange::from_center_tolerance(center, Tolerance::PPM(ppm))
             .ok_or_else(|| "unable to derive an XIC window from center m/z and ppm".to_owned())?;
-        self.activate_window(run, kind, window);
+        self.activate_window(window);
         Ok(())
     }
 }
@@ -137,57 +137,24 @@ impl PlotDockLayout {
     }
 }
 
-pub struct LcmsViewerApp {
-    run: Result<LoadedRun, String>,
-    selected_scan_ordinal: usize,
-    chromatogram_mode: ChromatogramMode,
-    tic_trace_kind: TicTraceKind,
-    show_grid: bool,
-    chromatogram_zoom: PlotZoomState,
-    spectrum_zoom: PlotZoomState,
-    xic_state: XicState,
-    dock_layout: PlotDockLayout,
-    chromatogram_detached: bool,
-    spectrum_detached: bool,
+pub(crate) struct RunWorkspace {
+    pub run: LoadedRun,
+    pub selected_scan_ordinal: usize,
+    pub spectrum_zoom: PlotZoomState,
+    pub visible: bool,
 }
 
-impl LcmsViewerApp {
-    pub fn load_sample() -> Self {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/example.mzML");
-        match load_run_from_path(&path) {
-            Ok(run) => {
-                let selected_scan_ordinal = run
-                    .first_ms1_ordinal()
-                    .or_else(|| (!run.scans.is_empty()).then_some(0))
-                    .unwrap_or_default();
-
-                Self {
-                    run: Ok(run),
-                    selected_scan_ordinal,
-                    chromatogram_mode: ChromatogramMode::Tic,
-                    tic_trace_kind: TicTraceKind::Ms1Only,
-                    show_grid: false,
-                    chromatogram_zoom: PlotZoomState::default(),
-                    spectrum_zoom: PlotZoomState::default(),
-                    xic_state: XicState::default(),
-                    dock_layout: PlotDockLayout::ChromatogramTop,
-                    chromatogram_detached: false,
-                    spectrum_detached: false,
-                }
-            }
-            Err(error) => Self {
-                run: Err(error.to_string()),
-                selected_scan_ordinal: 0,
-                chromatogram_mode: ChromatogramMode::Tic,
-                tic_trace_kind: TicTraceKind::Ms1Only,
-                show_grid: false,
-                chromatogram_zoom: PlotZoomState::default(),
-                spectrum_zoom: PlotZoomState::default(),
-                xic_state: XicState::default(),
-                dock_layout: PlotDockLayout::ChromatogramTop,
-                chromatogram_detached: false,
-                spectrum_detached: false,
-            },
+impl RunWorkspace {
+    fn new(run: LoadedRun) -> Self {
+        let selected_scan_ordinal = run
+            .first_ms1_ordinal()
+            .or_else(|| (!run.scans.is_empty()).then_some(0))
+            .unwrap_or_default();
+        Self {
+            run,
+            selected_scan_ordinal,
+            spectrum_zoom: PlotZoomState::default(),
+            visible: true,
         }
     }
 
@@ -199,20 +166,134 @@ impl LcmsViewerApp {
     }
 }
 
+pub struct LcmsViewerApp {
+    runs: Vec<RunWorkspace>,
+    active_run_index: usize,
+    load_path_input: String,
+    load_error: Option<String>,
+    file_dialog: FileDialog,
+    chromatogram_mode: ChromatogramMode,
+    tic_trace_kind: TicTraceKind,
+    run_display_mode: RunDisplayMode,
+    show_grid: bool,
+    chromatogram_zoom: PlotZoomState,
+    xic_state: XicState,
+    dock_layout: PlotDockLayout,
+    chromatogram_detached: bool,
+    spectrum_detached: bool,
+}
+
+impl LcmsViewerApp {
+    pub fn load_sample() -> Self {
+        let mut app = Self {
+            runs: Vec::new(),
+            active_run_index: 0,
+            load_path_input: String::new(),
+            load_error: None,
+            file_dialog: new_file_dialog(),
+            chromatogram_mode: ChromatogramMode::Tic,
+            tic_trace_kind: TicTraceKind::Ms1Only,
+            run_display_mode: RunDisplayMode::Overlay,
+            show_grid: false,
+            chromatogram_zoom: PlotZoomState::default(),
+            xic_state: XicState::default(),
+            dock_layout: PlotDockLayout::ChromatogramTop,
+            chromatogram_detached: false,
+            spectrum_detached: false,
+        };
+
+        let sample_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/example.mzML");
+        app.load_path_input = sample_path.display().to_string();
+        if let Err(error) = app.try_add_run_from_path(sample_path) {
+            app.load_error = Some(error);
+        }
+        app
+    }
+
+    fn active_workspace(&self) -> Option<&RunWorkspace> {
+        self.runs.get(self.active_run_index)
+    }
+
+    fn try_add_run_from_path(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        match load_run_from_path(path) {
+            Ok(run) => {
+                self.runs.push(RunWorkspace::new(run));
+                self.active_run_index = self.runs.len().saturating_sub(1);
+                self.chromatogram_zoom = PlotZoomState::default();
+                Ok(())
+            }
+            Err(error) => Err(format!("{}: {}", path.display(), error)),
+        }
+    }
+
+    fn handle_path_load(&mut self) {
+        let paths = parse_path_list(&self.load_path_input);
+        if paths.is_empty() {
+            self.load_error = Some("path is empty".to_owned());
+            return;
+        }
+
+        let mut loaded_any = false;
+        let mut errors = Vec::new();
+        for path in paths {
+            match self.try_add_run_from_path(&path) {
+                Ok(()) => loaded_any = true,
+                Err(error) => errors.push(error),
+            }
+        }
+
+        self.load_error = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("\n"))
+        };
+
+        if loaded_any {
+            self.chromatogram_zoom = PlotZoomState::default();
+        }
+    }
+}
+
 impl eframe::App for LcmsViewerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let source_name = self
-            .run
-            .as_ref()
-            .map(|run| run.source_name().to_owned())
-            .unwrap_or_else(|_| "data/example.mzML".to_owned());
+        self.file_dialog.update(ctx);
+        if let Some(paths) = self.file_dialog.take_picked_multiple() {
+            self.load_path_input = paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.handle_path_load();
+        }
+
+        let active_source_name = self
+            .active_workspace()
+            .map(|workspace| workspace.run.source_name().to_owned())
+            .unwrap_or_else(|| "No run loaded".to_owned());
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("LC-MS Viewer");
                 ui.separator();
-                ui.label("Source:");
-                ui.monospace(source_name);
+                ui.label("Active:");
+                ui.monospace(active_source_name);
+                ui.separator();
+                ui.label("Load mzML:");
+                let response = ui.add(
+                    egui::TextEdit::multiline(&mut self.load_path_input)
+                        .desired_width(420.0)
+                        .desired_rows(2)
+                        .hint_text("One .mzML path per line"),
+                );
+                let enter_pressed =
+                    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if ui.button("Load").clicked() || enter_pressed {
+                    self.handle_path_load();
+                }
+                if ui.button("Browse").clicked() {
+                    self.file_dialog.pick_multiple();
+                }
                 ui.separator();
                 ui.label("Layout:");
                 egui::ComboBox::from_id_salt("plot_layout")
@@ -223,114 +304,131 @@ impl eframe::App for LcmsViewerApp {
                         }
                     });
                 ui.separator();
+                ui.label("Runs:");
+                ui.selectable_value(
+                    &mut self.run_display_mode,
+                    RunDisplayMode::Overlay,
+                    RunDisplayMode::Overlay.label(),
+                );
+                ui.selectable_value(
+                    &mut self.run_display_mode,
+                    RunDisplayMode::Stacked,
+                    RunDisplayMode::Stacked.label(),
+                );
+                ui.separator();
                 ui.checkbox(&mut self.chromatogram_detached, "Detach chromatogram");
                 ui.checkbox(&mut self.spectrum_detached, "Detach spectrum");
                 ui.checkbox(&mut self.show_grid, "Grid");
             });
+
+            if let Some(error) = &self.load_error {
+                ui.colored_label(egui::Color32::from_rgb(180, 64, 32), error);
+            }
         });
 
-        match &self.run {
-            Ok(run) => {
-                self.xic_state.sync_with_scan_kind(run, self.tic_trace_kind);
-
-                let mut sidebar_selection = None;
-                egui::SidePanel::left("scan_sidebar")
-                    .resizable(true)
-                    .default_width(260.0)
-                    .show(ctx, |ui| {
-                        sidebar_selection =
-                            panels::scan_sidebar(ui, run, self.selected_scan_ordinal);
-                    });
-
-                let mut plot_selection = None;
-                show_plot_workspace(
-                    ctx,
-                    run,
-                    self.selected_scan_ordinal,
-                    &mut self.chromatogram_mode,
-                    &mut self.tic_trace_kind,
-                    self.show_grid,
-                    &mut self.chromatogram_zoom,
-                    &mut self.spectrum_zoom,
-                    &mut self.xic_state,
-                    self.dock_layout,
-                    &mut self.chromatogram_detached,
-                    &mut self.spectrum_detached,
-                    &mut plot_selection,
-                );
-
-                if let Some(next_selection) = sidebar_selection.or(plot_selection) {
-                    self.set_selected_scan(next_selection);
-                }
-            }
-            Err(error) => {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.heading("Unable to load sample data");
-                    ui.label(error);
-                });
-            }
+        if self.runs.is_empty() {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading("No mzML file loaded");
+                ui.label("Enter a path to an .mzML file or use Browse.");
+            });
+            return;
         }
+
+        if self.active_run_index >= self.runs.len() {
+            self.active_run_index = self.runs.len().saturating_sub(1);
+        }
+
+        egui::SidePanel::left("run_sidebar")
+            .resizable(true)
+            .default_width(300.0)
+            .show(ctx, |ui| {
+                panels::run_sidebar(ui, &mut self.runs, &mut self.active_run_index);
+            });
+
+        if self.runs.is_empty() {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading("No mzML file loaded");
+                ui.label("Use Load or Browse to add one or more runs.");
+            });
+            return;
+        }
+
+        if self.active_run_index >= self.runs.len() {
+            self.active_run_index = self.runs.len().saturating_sub(1);
+        }
+
+        show_plot_workspace(
+            ctx,
+            &mut self.runs,
+            &mut self.active_run_index,
+            &mut self.chromatogram_mode,
+            &mut self.tic_trace_kind,
+            self.run_display_mode,
+            self.show_grid,
+            &mut self.chromatogram_zoom,
+            &mut self.xic_state,
+            self.dock_layout,
+            &mut self.chromatogram_detached,
+            &mut self.spectrum_detached,
+        );
     }
 }
 
 fn show_plot_workspace(
     ctx: &egui::Context,
-    run: &LoadedRun,
-    selected_scan_ordinal: usize,
+    runs: &mut [RunWorkspace],
+    active_run_index: &mut usize,
     chromatogram_mode: &mut ChromatogramMode,
     tic_trace_kind: &mut TicTraceKind,
+    run_display_mode: RunDisplayMode,
     show_grid: bool,
     chromatogram_zoom: &mut PlotZoomState,
-    spectrum_zoom: &mut PlotZoomState,
     xic_state: &mut XicState,
     dock_layout: PlotDockLayout,
     chromatogram_detached: &mut bool,
     spectrum_detached: &mut bool,
-    plot_selection: &mut Option<usize>,
 ) {
     match (*chromatogram_detached, *spectrum_detached) {
         (false, false) => show_split_workspace(
             ctx,
-            run,
-            selected_scan_ordinal,
+            runs,
+            active_run_index,
             chromatogram_mode,
             tic_trace_kind,
+            run_display_mode,
             show_grid,
             chromatogram_zoom,
-            spectrum_zoom,
             xic_state,
             dock_layout,
-            plot_selection,
         ),
         (false, true) => {
             egui::CentralPanel::default().show(ctx, |ui| {
-                merge_selection(
-                    plot_selection,
-                    panels::chromatogram_panel(
-                        ui,
-                        run,
-                        selected_scan_ordinal,
-                        chromatogram_mode,
-                        tic_trace_kind,
-                        show_grid,
-                        chromatogram_zoom,
-                        xic_state,
-                    ),
+                let _ = panels::chromatogram_panel(
+                    ui,
+                    runs,
+                    active_run_index,
+                    chromatogram_mode,
+                    tic_trace_kind,
+                    run_display_mode,
+                    show_grid,
+                    chromatogram_zoom,
+                    xic_state,
                 );
             });
         }
         (true, false) => {
             egui::CentralPanel::default().show(ctx, |ui| {
-                panels::spectrum_panel(
-                    ui,
-                    run,
-                    selected_scan_ordinal,
-                    spectrum_zoom,
-                    chromatogram_mode,
-                    *tic_trace_kind,
-                    show_grid,
-                    xic_state,
-                );
+                if let Some(active_workspace) = runs.get_mut(*active_run_index) {
+                    panels::spectrum_panel(
+                        ui,
+                        active_workspace,
+                        *active_run_index,
+                        chromatogram_mode,
+                        *tic_trace_kind,
+                        show_grid,
+                        xic_state,
+                    );
+                }
             });
         }
         (true, true) => {
@@ -347,21 +445,19 @@ fn show_plot_workspace(
         egui::Window::new("Chromatogram")
             .id(egui::Id::new("chromatogram_window"))
             .resizable(true)
-            .default_size([900.0, 320.0])
+            .default_size([960.0, 340.0])
             .open(chromatogram_detached)
             .show(ctx, |ui| {
-                merge_selection(
-                    plot_selection,
-                    panels::chromatogram_panel(
-                        ui,
-                        run,
-                        selected_scan_ordinal,
-                        chromatogram_mode,
-                        tic_trace_kind,
-                        show_grid,
-                        chromatogram_zoom,
-                        xic_state,
-                    ),
+                let _ = panels::chromatogram_panel(
+                    ui,
+                    runs,
+                    active_run_index,
+                    chromatogram_mode,
+                    tic_trace_kind,
+                    run_display_mode,
+                    show_grid,
+                    chromatogram_zoom,
+                    xic_state,
                 );
             });
     }
@@ -370,35 +466,35 @@ fn show_plot_workspace(
         egui::Window::new("Spectrum")
             .id(egui::Id::new("spectrum_window"))
             .resizable(true)
-            .default_size([900.0, 440.0])
+            .default_size([960.0, 440.0])
             .open(spectrum_detached)
             .show(ctx, |ui| {
-                panels::spectrum_panel(
-                    ui,
-                    run,
-                    selected_scan_ordinal,
-                    spectrum_zoom,
-                    chromatogram_mode,
-                    *tic_trace_kind,
-                    show_grid,
-                    xic_state,
-                );
+                if let Some(active_workspace) = runs.get_mut(*active_run_index) {
+                    panels::spectrum_panel(
+                        ui,
+                        active_workspace,
+                        *active_run_index,
+                        chromatogram_mode,
+                        *tic_trace_kind,
+                        show_grid,
+                        xic_state,
+                    );
+                }
             });
     }
 }
 
 fn show_split_workspace(
     ctx: &egui::Context,
-    run: &LoadedRun,
-    selected_scan_ordinal: usize,
+    runs: &mut [RunWorkspace],
+    active_run_index: &mut usize,
     chromatogram_mode: &mut ChromatogramMode,
     tic_trace_kind: &mut TicTraceKind,
+    run_display_mode: RunDisplayMode,
     show_grid: bool,
     chromatogram_zoom: &mut PlotZoomState,
-    spectrum_zoom: &mut PlotZoomState,
     xic_state: &mut XicState,
     dock_layout: PlotDockLayout,
-    plot_selection: &mut Option<usize>,
 ) {
     match dock_layout {
         PlotDockLayout::ChromatogramTop => {
@@ -407,31 +503,30 @@ fn show_split_workspace(
                 .default_height(300.0)
                 .min_height(180.0)
                 .show(ctx, |ui| {
-                    merge_selection(
-                        plot_selection,
-                        panels::chromatogram_panel(
-                            ui,
-                            run,
-                            selected_scan_ordinal,
-                            chromatogram_mode,
-                            tic_trace_kind,
-                            show_grid,
-                            chromatogram_zoom,
-                            xic_state,
-                        ),
+                    let _ = panels::chromatogram_panel(
+                        ui,
+                        runs,
+                        active_run_index,
+                        chromatogram_mode,
+                        tic_trace_kind,
+                        run_display_mode,
+                        show_grid,
+                        chromatogram_zoom,
+                        xic_state,
                     );
                 });
             egui::CentralPanel::default().show(ctx, |ui| {
-                panels::spectrum_panel(
-                    ui,
-                    run,
-                    selected_scan_ordinal,
-                    spectrum_zoom,
-                    chromatogram_mode,
-                    *tic_trace_kind,
-                    show_grid,
-                    xic_state,
-                );
+                if let Some(active_workspace) = runs.get_mut(*active_run_index) {
+                    panels::spectrum_panel(
+                        ui,
+                        active_workspace,
+                        *active_run_index,
+                        chromatogram_mode,
+                        *tic_trace_kind,
+                        show_grid,
+                        xic_state,
+                    );
+                }
             });
         }
         PlotDockLayout::ChromatogramBottom => {
@@ -440,105 +535,96 @@ fn show_split_workspace(
                 .default_height(300.0)
                 .min_height(180.0)
                 .show(ctx, |ui| {
-                    merge_selection(
-                        plot_selection,
-                        panels::chromatogram_panel(
-                            ui,
-                            run,
-                            selected_scan_ordinal,
-                            chromatogram_mode,
-                            tic_trace_kind,
-                            show_grid,
-                            chromatogram_zoom,
-                            xic_state,
-                        ),
+                    let _ = panels::chromatogram_panel(
+                        ui,
+                        runs,
+                        active_run_index,
+                        chromatogram_mode,
+                        tic_trace_kind,
+                        run_display_mode,
+                        show_grid,
+                        chromatogram_zoom,
+                        xic_state,
                     );
                 });
             egui::CentralPanel::default().show(ctx, |ui| {
-                panels::spectrum_panel(
-                    ui,
-                    run,
-                    selected_scan_ordinal,
-                    spectrum_zoom,
-                    chromatogram_mode,
-                    *tic_trace_kind,
-                    show_grid,
-                    xic_state,
-                );
+                if let Some(active_workspace) = runs.get_mut(*active_run_index) {
+                    panels::spectrum_panel(
+                        ui,
+                        active_workspace,
+                        *active_run_index,
+                        chromatogram_mode,
+                        *tic_trace_kind,
+                        show_grid,
+                        xic_state,
+                    );
+                }
             });
         }
         PlotDockLayout::ChromatogramLeft => {
             egui::SidePanel::left("chromatogram_dock")
                 .resizable(true)
-                .default_width(520.0)
+                .default_width(540.0)
                 .min_width(320.0)
                 .show(ctx, |ui| {
-                    merge_selection(
-                        plot_selection,
-                        panels::chromatogram_panel(
-                            ui,
-                            run,
-                            selected_scan_ordinal,
-                            chromatogram_mode,
-                            tic_trace_kind,
-                            show_grid,
-                            chromatogram_zoom,
-                            xic_state,
-                        ),
+                    let _ = panels::chromatogram_panel(
+                        ui,
+                        runs,
+                        active_run_index,
+                        chromatogram_mode,
+                        tic_trace_kind,
+                        run_display_mode,
+                        show_grid,
+                        chromatogram_zoom,
+                        xic_state,
                     );
                 });
             egui::CentralPanel::default().show(ctx, |ui| {
-                panels::spectrum_panel(
-                    ui,
-                    run,
-                    selected_scan_ordinal,
-                    spectrum_zoom,
-                    chromatogram_mode,
-                    *tic_trace_kind,
-                    show_grid,
-                    xic_state,
-                );
+                if let Some(active_workspace) = runs.get_mut(*active_run_index) {
+                    panels::spectrum_panel(
+                        ui,
+                        active_workspace,
+                        *active_run_index,
+                        chromatogram_mode,
+                        *tic_trace_kind,
+                        show_grid,
+                        xic_state,
+                    );
+                }
             });
         }
         PlotDockLayout::ChromatogramRight => {
             egui::SidePanel::right("chromatogram_dock")
                 .resizable(true)
-                .default_width(520.0)
+                .default_width(540.0)
                 .min_width(320.0)
                 .show(ctx, |ui| {
-                    merge_selection(
-                        plot_selection,
-                        panels::chromatogram_panel(
-                            ui,
-                            run,
-                            selected_scan_ordinal,
-                            chromatogram_mode,
-                            tic_trace_kind,
-                            show_grid,
-                            chromatogram_zoom,
-                            xic_state,
-                        ),
+                    let _ = panels::chromatogram_panel(
+                        ui,
+                        runs,
+                        active_run_index,
+                        chromatogram_mode,
+                        tic_trace_kind,
+                        run_display_mode,
+                        show_grid,
+                        chromatogram_zoom,
+                        xic_state,
                     );
                 });
             egui::CentralPanel::default().show(ctx, |ui| {
-                panels::spectrum_panel(
-                    ui,
-                    run,
-                    selected_scan_ordinal,
-                    spectrum_zoom,
-                    chromatogram_mode,
-                    *tic_trace_kind,
-                    show_grid,
-                    xic_state,
-                );
+                if let Some(active_workspace) = runs.get_mut(*active_run_index) {
+                    panels::spectrum_panel(
+                        ui,
+                        active_workspace,
+                        *active_run_index,
+                        chromatogram_mode,
+                        *tic_trace_kind,
+                        show_grid,
+                        xic_state,
+                    );
+                }
             });
         }
-    }
-}
-
-fn merge_selection(target: &mut Option<usize>, candidate: Option<usize>) {
-    if target.is_none() {
-        *target = candidate;
     }
 }
 
@@ -556,4 +642,20 @@ fn parse_positive_f64(value: &str, label: &str) -> Result<f64, String> {
     } else {
         Err(format!("{} must be > 0", label))
     }
+}
+
+fn parse_path_list(value: &str) -> Vec<PathBuf> {
+    value
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn new_file_dialog() -> FileDialog {
+    FileDialog::new()
+        .title("Select mzML files")
+        .add_file_filter_extensions("mzML", vec!["mzML", "mzml"])
+        .default_file_filter("mzML")
 }

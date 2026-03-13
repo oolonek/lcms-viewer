@@ -60,8 +60,6 @@ impl MzRange {
 
 #[derive(Clone, Debug)]
 pub struct ExtractedIonChromatogram {
-    pub window: MzRange,
-    pub scan_kind: TicTraceKind,
     pub points: Vec<[f64; 2]>,
     pub scan_ordinals: Vec<usize>,
 }
@@ -70,10 +68,6 @@ impl ExtractedIonChromatogram {
     pub fn point_for_scan(&self, ordinal: usize) -> Option<[f64; 2]> {
         let index = self.scan_ordinals.binary_search(&ordinal).ok()?;
         self.points.get(index).copied()
-    }
-
-    pub fn label(&self) -> String {
-        format!("Base-peak XIC {}", self.window.label())
     }
 }
 
@@ -145,19 +139,6 @@ impl LoadedRun {
         }
     }
 
-    pub fn nearest_scan_ordinal_for_rt(
-        &self,
-        rt_minutes: f64,
-        kind: TicTraceKind,
-    ) -> Option<usize> {
-        match kind {
-            TicTraceKind::AllScans => nearest_scan_ordinal_in_all_scans(&self.scans, rt_minutes),
-            TicTraceKind::Ms1Only => {
-                nearest_scan_ordinal(&self.scans, &self.ms1_scan_ordinals, rt_minutes)
-            }
-        }
-    }
-
     pub fn extract_base_peak_chromatogram(
         &self,
         kind: TicTraceKind,
@@ -190,8 +171,6 @@ impl LoadedRun {
         }
 
         ExtractedIonChromatogram {
-            window,
-            scan_kind: kind,
             points,
             scan_ordinals,
         }
@@ -207,134 +186,11 @@ fn base_peak_intensity_in_window(scan: &Spectrum, window: MzRange) -> f32 {
         })
 }
 
-pub fn nearest_scan_ordinal_in_all_scans(scans: &[Spectrum], rt_minutes: f64) -> Option<usize> {
-    if scans.is_empty() {
-        return None;
-    }
-
-    match scans.binary_search_by(|scan| scan.start_time().total_cmp(&rt_minutes)) {
-        Ok(index) => Some(index),
-        Err(0) => Some(0),
-        Err(index) if index >= scans.len() => Some(scans.len() - 1),
-        Err(index) => {
-            let before = index - 1;
-            let after = index;
-            let nearest = if (rt_minutes - scans[before].start_time()).abs()
-                <= (scans[after].start_time() - rt_minutes).abs()
-            {
-                before
-            } else {
-                after
-            };
-            Some(nearest)
-        }
-    }
-}
-
-pub fn nearest_scan_ordinal(
-    scans: &[Spectrum],
-    ms1_scan_ordinals: &[usize],
-    rt_minutes: f64,
-) -> Option<usize> {
-    if ms1_scan_ordinals.is_empty() {
-        return None;
-    }
-
-    match ms1_scan_ordinals
-        .binary_search_by(|ordinal| scans[*ordinal].start_time().total_cmp(&rt_minutes))
-    {
-        Ok(index) => Some(ms1_scan_ordinals[index]),
-        Err(0) => Some(ms1_scan_ordinals[0]),
-        Err(index) if index >= ms1_scan_ordinals.len() => {
-            Some(ms1_scan_ordinals[ms1_scan_ordinals.len() - 1])
-        }
-        Err(index) => {
-            let before = ms1_scan_ordinals[index - 1];
-            let after = ms1_scan_ordinals[index];
-            let nearest = if (rt_minutes - scans[before].start_time()).abs()
-                <= (scans[after].start_time() - rt_minutes).abs()
-            {
-                before
-            } else {
-                after
-            };
-            Some(nearest)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        LoadedRun, MzRange, RunMetrics, TicTraceKind, nearest_scan_ordinal,
-        nearest_scan_ordinal_in_all_scans,
-    };
+    use super::{LoadedRun, MzRange, RunMetrics, TicTraceKind};
     use mzdata::spectrum::Spectrum;
     use mzpeaks::peak::CentroidPeak;
-
-    #[test]
-    fn nearest_scan_prefers_closest_point() {
-        let ms1_scan_ordinals = vec![3, 4, 7];
-        let mut scans = vec![Spectrum::default(); 8];
-        scans[3]
-            .description
-            .acquisition
-            .first_scan_mut()
-            .unwrap()
-            .start_time = 1.0;
-        scans[4]
-            .description
-            .acquisition
-            .first_scan_mut()
-            .unwrap()
-            .start_time = 2.0;
-        scans[7]
-            .description
-            .acquisition
-            .first_scan_mut()
-            .unwrap()
-            .start_time = 4.0;
-
-        assert_eq!(
-            nearest_scan_ordinal(&scans, &ms1_scan_ordinals, 0.8),
-            Some(3)
-        );
-        assert_eq!(
-            nearest_scan_ordinal(&scans, &ms1_scan_ordinals, 2.6),
-            Some(4)
-        );
-        assert_eq!(
-            nearest_scan_ordinal(&scans, &ms1_scan_ordinals, 3.6),
-            Some(7)
-        );
-    }
-
-    #[test]
-    fn nearest_all_scan_prefers_closest_scan() {
-        let mut scans = vec![Spectrum::default(); 3];
-        scans[0]
-            .description
-            .acquisition
-            .first_scan_mut()
-            .unwrap()
-            .start_time = 1.0;
-        scans[1]
-            .description
-            .acquisition
-            .first_scan_mut()
-            .unwrap()
-            .start_time = 2.0;
-        scans[2]
-            .description
-            .acquisition
-            .first_scan_mut()
-            .unwrap()
-            .start_time = 4.0;
-
-        assert_eq!(nearest_scan_ordinal_in_all_scans(&scans, 0.8), Some(0));
-        assert_eq!(nearest_scan_ordinal_in_all_scans(&scans, 2.6), Some(1));
-        assert_eq!(nearest_scan_ordinal_in_all_scans(&scans, 3.6), Some(2));
-    }
 
     #[test]
     fn extracted_chromatogram_uses_base_peak_in_window() {

@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.100"
 eframe = "0.33.3"
+egui-file-dialog = "0.12.0"
 egui_plot = "0.34.1"
 mzdata = "0.63.3"
 mzpeaks = "1.0.9"
