@@ -8,7 +8,9 @@ use crate::gui::LcmsViewerApp;
 
 fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 920.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_maximized(true)
+            .with_inner_size([1440.0, 920.0]),
         ..Default::default()
     };
 
