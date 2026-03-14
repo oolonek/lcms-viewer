@@ -17,6 +17,8 @@ const RUN_COLORS: [Color32; 8] = [
     Color32::from_rgb(72, 78, 160),
     Color32::from_rgb(194, 96, 140),
 ];
+const CHROMATOGRAM_LABEL_COUNT: usize = 3;
+const SPECTRUM_LABEL_COUNT: usize = 8;
 
 struct RunTrace {
     run_index: usize,
@@ -147,6 +149,7 @@ pub fn chromatogram_panel(
     tic_trace_kind: &mut TicTraceKind,
     run_display_mode: RunDisplayMode,
     show_grid: bool,
+    show_peak_labels: bool,
     zoom_state: &mut PlotZoomState,
     xic_state: &mut XicState,
 ) {
@@ -286,6 +289,9 @@ pub fn chromatogram_panel(
     if let Some((rt, point, color)) = selected_rt_marker {
         paint_selected_chromatogram_marker(ui, &plot_response.transform, rt, point, color);
     }
+    if show_peak_labels {
+        paint_chromatogram_peak_labels(ui, &plot_response, &traces);
+    }
 
     if let Some(pointer) = plot_response.response.hover_pos()
         && let Some((trace, index)) = nearest_visible_trace_point(&traces, &plot_response, pointer)
@@ -329,6 +335,8 @@ pub fn spectrum_panel(
     chromatogram_mode: &mut ChromatogramMode,
     tic_trace_kind: TicTraceKind,
     show_grid: bool,
+    show_peak_labels: bool,
+    ms2_match_tolerance: Option<mzpeaks::Tolerance>,
     xic_state: &mut XicState,
 ) {
     ui.add_space(8.0);
@@ -370,6 +378,9 @@ pub fn spectrum_panel(
         paint_active_mass_window(ui, &plot_response, window);
     }
     paint_spectrum_sticks(ui, &plot_response, scan, spectrum_color);
+    if show_peak_labels {
+        paint_spectrum_peak_labels(ui, &plot_response, scan, spectrum_color);
+    }
 
     if let Some(pointer) = plot_response
         .response
@@ -392,6 +403,34 @@ pub fn spectrum_panel(
         }
     }
 
+    let mut pending_ms2_selection = None;
+    let mut clear_ms2_selection = false;
+    if plot_response.response.clicked_by(PointerButton::Secondary)
+        && scan.ms_level() == 1
+        && let Some(tolerance) = ms2_match_tolerance
+        && let Some(pointer) = plot_response
+            .response
+            .interact_pointer_pos()
+            .map(|position| plot_response.transform.value_from_position(position))
+    {
+        let peaks: Vec<(f64, f64)> = scan
+            .peaks()
+            .iter()
+            .map(|peak| (peak.mz, f64::from(peak.intensity)))
+            .collect();
+        if let Some((mz, _)) = nearest_spectrum_peak(&peaks, pointer.x)
+            && let Some(ms2_ordinal) = workspace.run.nearest_associated_ms2_for_peak(
+                workspace.selected_scan_ordinal,
+                mz,
+                tolerance,
+            )
+        {
+            pending_ms2_selection = Some(ms2_ordinal);
+        } else {
+            clear_ms2_selection = true;
+        }
+    }
+
     if let Some(window) =
         handle_horizontal_mass_range_selection(ui, &plot_response, &mut xic_state.drag_state)
     {
@@ -411,7 +450,103 @@ pub fn spectrum_panel(
         );
     }
 
+    if let Some(ms2_ordinal) = pending_ms2_selection {
+        workspace.set_selected_ms2_scan(ms2_ordinal);
+    } else if clear_ms2_selection {
+        workspace.selected_ms2_scan_ordinal = None;
+        workspace.ms2_spectrum_zoom = PlotZoomState::default();
+    }
+
     let _ = tic_trace_kind;
+}
+
+pub fn ms2_spectrum_panel(
+    ui: &mut egui::Ui,
+    workspace: &mut RunWorkspace,
+    run_index: usize,
+    show_grid: bool,
+    show_peak_labels: bool,
+) -> bool {
+    let mut close_requested = false;
+    ui.horizontal(|ui| {
+        ui.heading("Fragmentation Spectrum");
+        if ui.button("Close").clicked() {
+            close_requested = true;
+        }
+    });
+
+    let Some(ms2_ordinal) = workspace.selected_ms2_scan_ordinal else {
+        ui.label("Right-click an MS1 peak in the spectrum panel to open the closest associated MS2 scan.");
+        return close_requested;
+    };
+
+    let Some(scan) = workspace.run.scan(ms2_ordinal) else {
+        ui.label("Selected MS2 scan is unavailable.");
+        return close_requested;
+    };
+
+    let summary = workspace
+        .run
+        .scan_summary(ms2_ordinal)
+        .expect("scan and summary vectors must stay aligned");
+    let precursor_label = scan
+        .precursor()
+        .map(format_precursor_label)
+        .unwrap_or_else(|| "precursor metadata unavailable".to_owned());
+
+    ui.label(RichText::new(scan_summary(ms2_ordinal, scan, summary)).monospace());
+    ui.label(precursor_label);
+    ui.label("Drag to zoom. Double-click to reset.");
+
+    let spectrum_color = run_color(run_index);
+    let full_bounds = spectrum_bounds(scan);
+    let zoom_bounds = workspace.ms2_spectrum_zoom.bounds.or(full_bounds);
+    let plot_height = ui.available_height().max(180.0);
+    let plot_response =
+        locked_zoom_plot("ms2_spectrum_plot", plot_height, show_grid).show(ui, |plot_ui| {
+            if let Some(bounds) = zoom_bounds {
+                plot_ui.set_auto_bounds(false);
+                plot_ui.set_plot_bounds(bounds);
+            } else {
+                plot_ui.set_auto_bounds(true);
+            }
+        });
+
+    paint_spectrum_sticks(ui, &plot_response, scan, spectrum_color);
+    if show_peak_labels {
+        paint_spectrum_peak_labels(ui, &plot_response, scan, spectrum_color);
+    }
+
+    if let Some(pointer) = plot_response
+        .response
+        .hover_pos()
+        .map(|position| plot_response.transform.value_from_position(position))
+    {
+        let peaks: Vec<(f64, f64)> = scan
+            .peaks()
+            .iter()
+            .map(|peak| (peak.mz, f64::from(peak.intensity)))
+            .collect();
+        if let Some((mz, intensity)) = nearest_spectrum_peak(&peaks, pointer.x) {
+            paint_data_label(
+                ui,
+                &plot_response,
+                PlotPoint::new(mz, intensity),
+                format!("m/z: {:.5}\nI: {:.3e}", mz, intensity),
+                spectrum_color,
+            );
+        }
+    }
+
+    let _ = handle_manual_plot_interaction(
+        ui,
+        &plot_response,
+        &mut workspace.ms2_spectrum_zoom,
+        PointerButton::Primary,
+        |min_x, max_x| spectrum_bounds_for_x_range(scan, min_x, max_x),
+    );
+
+    close_requested
 }
 
 fn build_run_traces(
@@ -534,6 +669,23 @@ fn scan_summary(
     )
 }
 
+fn format_precursor_label(precursor: &mzdata::spectrum::Precursor) -> String {
+    let selected_ion = precursor
+        .ions
+        .first()
+        .map(|ion| format!("selected ion {:.5} m/z", ion.mz))
+        .unwrap_or_else(|| "selected ion unavailable".to_owned());
+    let isolation = if precursor.isolation_window.is_empty() {
+        "isolation window unavailable".to_owned()
+    } else {
+        format!(
+            "window {:.5}-{:.5}",
+            precursor.isolation_window.lower_bound, precursor.isolation_window.upper_bound
+        )
+    };
+    format!("{} | {}", selected_ion, isolation)
+}
+
 fn locked_zoom_plot<'a>(id: &'a str, height: f32, show_grid: bool) -> Plot<'a> {
     Plot::new(id)
         .height(height)
@@ -622,6 +774,37 @@ fn paint_data_label<R>(
     painter.galley(rect.min, galley, text_color);
 }
 
+fn paint_annotation_label<R>(
+    ui: &mut egui::Ui,
+    plot_response: &PlotResponse<R>,
+    point: PlotPoint,
+    text: String,
+    color: Color32,
+    occupied_rects: &mut Vec<egui::Rect>,
+    avoid_points: &[egui::Pos2],
+) {
+    let frame = *plot_response.transform.frame();
+    let painter = ui.painter().with_clip_rect(frame);
+    let font_id = TextStyle::Small.resolve(ui.style());
+    let text_color = color;
+    let screen_pos = plot_response.transform.position_from_point(&point);
+    let galley = painter.layout_no_wrap(text, font_id, text_color);
+    let text_padding = egui::vec2(4.0, 2.0);
+    let Some(rect) = annotation_rect(
+        frame,
+        screen_pos,
+        galley.size(),
+        text_padding,
+        occupied_rects,
+        avoid_points,
+    ) else {
+        return;
+    };
+
+    painter.galley(rect.min + text_padding, galley, text_color);
+    occupied_rects.push(rect.expand(4.0));
+}
+
 fn paint_selected_chromatogram_marker(
     ui: &mut egui::Ui,
     transform: &egui_plot::PlotTransform,
@@ -640,6 +823,190 @@ fn paint_selected_chromatogram_marker(
     let bottom = egui::pos2(top.x, frame.bottom());
     painter.line_segment([top, bottom], Stroke::new(2.0, color));
     painter.circle_filled(transform.position_from_point(&selected_point), 4.5, color);
+}
+
+fn paint_chromatogram_peak_labels(
+    ui: &mut egui::Ui,
+    plot_response: &PlotResponse<()>,
+    traces: &[RunTrace],
+) {
+    let avoid_points = traces
+        .iter()
+        .flat_map(|trace| trace.plot_points.iter())
+        .map(|point| {
+            plot_response
+                .transform
+                .position_from_point(&PlotPoint::new(point[0], point[1]))
+        })
+        .collect::<Vec<_>>();
+    let mut occupied_rects = Vec::new();
+
+    for trace in traces {
+        for index in chromatogram_label_indices(trace, &plot_response.transform.bounds()) {
+            let plot_point = trace.plot_points[index];
+            let raw_point = trace.raw_points[index];
+            paint_annotation_label(
+                ui,
+                plot_response,
+                PlotPoint::new(plot_point[0], plot_point[1]),
+                format!("{:.2}", raw_point[0]),
+                trace.color,
+                &mut occupied_rects,
+                &avoid_points,
+            );
+        }
+    }
+}
+
+fn chromatogram_label_indices(trace: &RunTrace, bounds: &PlotBounds) -> Vec<usize> {
+    if trace.raw_points.is_empty() {
+        return Vec::new();
+    }
+
+    let min_x = bounds.min()[0];
+    let max_x = bounds.max()[0];
+    let min_y = bounds.min()[1];
+    let max_y = bounds.max()[1];
+
+    let mut candidates = trace
+        .raw_points
+        .iter()
+        .zip(trace.plot_points.iter())
+        .enumerate()
+        .filter(|(_, (raw_point, plot_point))| {
+            raw_point[0] >= min_x
+                && raw_point[0] <= max_x
+                && plot_point[1] >= min_y
+                && plot_point[1] <= max_y
+        })
+        .filter_map(|(index, (_, plot_point))| {
+            let current = plot_point[1];
+            let left = index
+                .checked_sub(1)
+                .and_then(|prev| trace.plot_points.get(prev))
+                .map(|point| point[1]);
+            let right = trace.plot_points.get(index + 1).map(|point| point[1]);
+            let is_local_max = left.map_or(true, |value| current >= value)
+                && right.map_or(true, |value| current >= value);
+            is_local_max.then_some((index, current))
+        })
+        .collect::<Vec<_>>();
+
+    if candidates.is_empty() {
+        if let Some((index, _)) = trace
+            .plot_points
+            .iter()
+            .enumerate()
+            .filter(|(_, point)| {
+                point[0] >= min_x && point[0] <= max_x && point[1] >= min_y && point[1] <= max_y
+            })
+            .max_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]))
+        {
+            return vec![index];
+        }
+        return Vec::new();
+    }
+
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    candidates.truncate(CHROMATOGRAM_LABEL_COUNT);
+    candidates.sort_by_key(|(index, _)| *index);
+    candidates.into_iter().map(|(index, _)| index).collect()
+}
+
+fn paint_spectrum_peak_labels(
+    ui: &mut egui::Ui,
+    plot_response: &PlotResponse<()>,
+    scan: &mzdata::spectrum::Spectrum,
+    color: Color32,
+) {
+    let bounds = plot_response.transform.bounds();
+    let min_mz = bounds.min()[0];
+    let max_mz = bounds.max()[0];
+    let max_intensity = bounds.max()[1];
+
+    let mut candidates = scan
+        .peaks()
+        .iter()
+        .filter(|peak| peak.mz >= min_mz && peak.mz <= max_mz)
+        .map(|peak| (peak.mz, f64::from(peak.intensity)))
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let avoid_points = candidates
+        .iter()
+        .map(|(mz, intensity)| {
+            plot_response
+                .transform
+                .position_from_point(&PlotPoint::new(*mz, (*intensity).min(max_intensity)))
+        })
+        .collect::<Vec<_>>();
+    let mut occupied_rects = Vec::new();
+
+    for (mz, intensity) in candidates.into_iter().take(SPECTRUM_LABEL_COUNT) {
+        paint_annotation_label(
+            ui,
+            plot_response,
+            PlotPoint::new(mz, intensity.min(max_intensity)),
+            format!("{:.4}", mz),
+            color,
+            &mut occupied_rects,
+            &avoid_points,
+        );
+    }
+}
+
+fn annotation_rect(
+    frame: egui::Rect,
+    screen_pos: egui::Pos2,
+    text_size: egui::Vec2,
+    text_padding: egui::Vec2,
+    occupied_rects: &[egui::Rect],
+    avoid_points: &[egui::Pos2],
+) -> Option<egui::Rect> {
+    let label_size = text_size + text_padding * 2.0;
+    let gap_x = 3.0;
+    let gap_y = 2.0;
+    let candidates = [
+        egui::pos2(screen_pos.x + gap_x, screen_pos.y - label_size.y * 0.5),
+        egui::pos2(screen_pos.x + gap_x, screen_pos.y - label_size.y - gap_y),
+        egui::pos2(screen_pos.x + gap_x, screen_pos.y + gap_y),
+        egui::pos2(
+            screen_pos.x - gap_x - label_size.x,
+            screen_pos.y - label_size.y * 0.5,
+        ),
+        egui::pos2(
+            screen_pos.x - gap_x - label_size.x,
+            screen_pos.y - label_size.y - gap_y,
+        ),
+        egui::pos2(screen_pos.x - gap_x - label_size.x, screen_pos.y + gap_y),
+    ];
+
+    for min in candidates {
+        let rect = egui::Rect::from_min_size(min, label_size);
+        if !frame.contains_rect(rect) {
+            continue;
+        }
+        if occupied_rects
+            .iter()
+            .any(|occupied| occupied.intersects(rect))
+        {
+            continue;
+        }
+        let expanded = rect.expand2(egui::vec2(2.0, 2.0));
+        let collides_with_data = avoid_points
+            .iter()
+            .any(|point| *point != screen_pos && expanded.contains(*point));
+        if collides_with_data {
+            continue;
+        }
+        return Some(rect);
+    }
+
+    let fallback_min = egui::pos2(
+        (screen_pos.x + gap_x).clamp(frame.left(), frame.right() - label_size.x),
+        (screen_pos.y - label_size.y * 0.5).clamp(frame.top(), frame.bottom() - label_size.y),
+    );
+    let rect = egui::Rect::from_min_size(fallback_min, label_size);
+    frame.contains_rect(rect).then_some(rect)
 }
 
 fn paint_active_mass_window(ui: &mut egui::Ui, plot_response: &PlotResponse<()>, window: MzRange) {

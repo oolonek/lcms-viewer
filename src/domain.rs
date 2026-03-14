@@ -175,6 +175,106 @@ impl LoadedRun {
             scan_ordinals,
         }
     }
+
+    pub fn nearest_associated_ms2_for_peak(
+        &self,
+        precursor_scan_ordinal: usize,
+        target_mz: f64,
+        tolerance: Tolerance,
+    ) -> Option<usize> {
+        let precursor_scan = self.scan(precursor_scan_ordinal)?;
+        let precursor_id = precursor_scan.id();
+        let precursor_rt = precursor_scan.start_time();
+        let cycle_end = self
+            .ms1_scan_ordinals
+            .iter()
+            .copied()
+            .find(|ordinal| *ordinal > precursor_scan_ordinal)
+            .unwrap_or(self.scans.len());
+
+        self.best_ms2_candidate(
+            (precursor_scan_ordinal + 1)..cycle_end,
+            precursor_id,
+            precursor_rt,
+            target_mz,
+            tolerance,
+        )
+        .or_else(|| {
+            self.best_ms2_candidate(
+                (precursor_scan_ordinal + 1)..self.scans.len(),
+                precursor_id,
+                precursor_rt,
+                target_mz,
+                tolerance,
+            )
+        })
+    }
+
+    fn best_ms2_candidate(
+        &self,
+        ordinals: std::ops::Range<usize>,
+        precursor_id: &str,
+        precursor_rt: f64,
+        target_mz: f64,
+        tolerance: Tolerance,
+    ) -> Option<usize> {
+        let mut best_candidate: Option<(usize, bool, f64, f64)> = None;
+
+        for ordinal in ordinals {
+            let Some(scan) = self.scan(ordinal) else {
+                continue;
+            };
+            if scan.ms_level() != 2 {
+                continue;
+            }
+            let Some(precursor) = scan.description.precursor.first() else {
+                continue;
+            };
+
+            let matches_parent = precursor.precursor_id.as_deref() == Some(precursor_id);
+            let Some(precursor_target) = precursor_display_mz(precursor) else {
+                continue;
+            };
+            if !tolerance.test(target_mz, precursor_target) {
+                continue;
+            }
+            let mz_distance = (precursor_target - target_mz).abs();
+            let rt_distance = (scan.start_time() - precursor_rt).abs();
+            let candidate = (ordinal, matches_parent, mz_distance, rt_distance);
+
+            if best_candidate
+                .as_ref()
+                .is_none_or(|best| is_better_ms2_candidate(&candidate, best))
+            {
+                best_candidate = Some(candidate);
+            }
+        }
+
+        best_candidate.map(|candidate| candidate.0)
+    }
+}
+
+fn is_better_ms2_candidate(
+    candidate: &(usize, bool, f64, f64),
+    best: &(usize, bool, f64, f64),
+) -> bool {
+    if candidate.2 != best.2 {
+        return candidate.2 < best.2;
+    }
+    if candidate.1 != best.1 {
+        return candidate.1 && !best.1;
+    }
+    if candidate.3 != best.3 {
+        return candidate.3 < best.3;
+    }
+    candidate.0 < best.0
+}
+
+fn precursor_display_mz(precursor: &mzdata::spectrum::Precursor) -> Option<f64> {
+    precursor.ions.first().map(|ion| ion.mz).or_else(|| {
+        (precursor.isolation_window.target > 0.0)
+            .then_some(f64::from(precursor.isolation_window.target))
+    })
 }
 
 fn base_peak_intensity_in_window(scan: &Spectrum, window: MzRange) -> f32 {
@@ -189,7 +289,8 @@ fn base_peak_intensity_in_window(scan: &Spectrum, window: MzRange) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{LoadedRun, MzRange, RunMetrics, TicTraceKind};
-    use mzdata::spectrum::Spectrum;
+    use mzdata::spectrum::{IsolationWindow, Precursor, Spectrum};
+    use mzpeaks::Tolerance;
     use mzpeaks::peak::CentroidPeak;
 
     #[test]
@@ -259,5 +360,65 @@ mod tests {
         assert_eq!(xic_ms1.points, vec![[1.0, 25.0], [3.0, 15.0]]);
         assert_eq!(xic_ms1.point_for_scan(2), Some([3.0, 15.0]));
         assert_eq!(xic_ms1.point_for_scan(1), None);
+    }
+
+    #[test]
+    fn nearest_associated_ms2_prefers_matching_cycle_and_precursor() {
+        let mut scans = vec![
+            Spectrum::default(),
+            Spectrum::default(),
+            Spectrum::default(),
+            Spectrum::default(),
+        ];
+
+        for (index, scan) in scans.iter_mut().enumerate() {
+            scan.description.index = index;
+            scan.description.id = format!("scan={}", index + 1);
+            scan.description.ms_level = if index == 0 || index == 3 { 1 } else { 2 };
+            scan.description
+                .acquisition
+                .first_scan_mut()
+                .unwrap()
+                .start_time = index as f64;
+        }
+
+        scans[1].description.precursor.push(Precursor {
+            precursor_id: Some("scan=1".to_string()),
+            isolation_window: IsolationWindow::around(100.0, 0.5),
+            ..Default::default()
+        });
+        scans[2].description.precursor.push(Precursor {
+            precursor_id: Some("scan=1".to_string()),
+            isolation_window: IsolationWindow::around(300.0, 0.5),
+            ..Default::default()
+        });
+
+        let run = LoadedRun {
+            display_name: "test".to_string(),
+            metadata: Default::default(),
+            metrics: RunMetrics {
+                total_scans: 4,
+                ms1_scans: 2,
+                msn_scans: 2,
+                rt_range_minutes: Some((0.0, 3.0)),
+            },
+            chromatogram: None,
+            ms1_scan_ordinals: vec![0, 3],
+            scans,
+            scan_summaries: Vec::new(),
+        };
+
+        assert_eq!(
+            run.nearest_associated_ms2_for_peak(0, 100.1, Tolerance::Da(0.5)),
+            Some(1)
+        );
+        assert_eq!(
+            run.nearest_associated_ms2_for_peak(0, 299.9, Tolerance::Da(0.5)),
+            Some(2)
+        );
+        assert_eq!(
+            run.nearest_associated_ms2_for_peak(0, 250.0, Tolerance::Da(0.1)),
+            None
+        );
     }
 }

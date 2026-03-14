@@ -141,6 +141,8 @@ pub(crate) struct RunWorkspace {
     pub run: LoadedRun,
     pub selected_scan_ordinal: usize,
     pub spectrum_zoom: PlotZoomState,
+    pub selected_ms2_scan_ordinal: Option<usize>,
+    pub ms2_spectrum_zoom: PlotZoomState,
     pub visible: bool,
 }
 
@@ -154,6 +156,8 @@ impl RunWorkspace {
             run,
             selected_scan_ordinal,
             spectrum_zoom: PlotZoomState::default(),
+            selected_ms2_scan_ordinal: None,
+            ms2_spectrum_zoom: PlotZoomState::default(),
             visible: true,
         }
     }
@@ -161,8 +165,17 @@ impl RunWorkspace {
     fn set_selected_scan(&mut self, ordinal: usize) {
         if self.selected_scan_ordinal != ordinal {
             self.spectrum_zoom = PlotZoomState::default();
+            self.selected_ms2_scan_ordinal = None;
+            self.ms2_spectrum_zoom = PlotZoomState::default();
         }
         self.selected_scan_ordinal = ordinal;
+    }
+
+    fn set_selected_ms2_scan(&mut self, ordinal: usize) {
+        if self.selected_ms2_scan_ordinal != Some(ordinal) {
+            self.ms2_spectrum_zoom = PlotZoomState::default();
+        }
+        self.selected_ms2_scan_ordinal = Some(ordinal);
     }
 }
 
@@ -176,8 +189,11 @@ pub struct LcmsViewerApp {
     tic_trace_kind: TicTraceKind,
     run_display_mode: RunDisplayMode,
     show_grid: bool,
+    show_peak_labels: bool,
+    ms2_match_ppm_input: String,
     chromatogram_zoom: PlotZoomState,
     xic_state: XicState,
+    show_ms2_panel: bool,
     dock_layout: PlotDockLayout,
     chromatogram_detached: bool,
     spectrum_detached: bool,
@@ -195,8 +211,11 @@ impl LcmsViewerApp {
             tic_trace_kind: TicTraceKind::Ms1Only,
             run_display_mode: RunDisplayMode::Overlay,
             show_grid: false,
+            show_peak_labels: true,
+            ms2_match_ppm_input: "20".to_owned(),
             chromatogram_zoom: PlotZoomState::default(),
             xic_state: XicState::default(),
+            show_ms2_panel: true,
             dock_layout: PlotDockLayout::ChromatogramTop,
             chromatogram_detached: false,
             spectrum_detached: false,
@@ -271,6 +290,12 @@ impl eframe::App for LcmsViewerApp {
             .active_workspace()
             .map(|workspace| workspace.run.source_name().to_owned())
             .unwrap_or_else(|| "No run loaded".to_owned());
+        let ms2_match_tolerance = parse_positive_f64(&self.ms2_match_ppm_input, "MS2 ppm")
+            .ok()
+            .map(Tolerance::PPM);
+        let ms2_tolerance_error = ms2_match_tolerance
+            .is_none()
+            .then_some("MS2 ppm must be > 0".to_owned());
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -318,10 +343,19 @@ impl eframe::App for LcmsViewerApp {
                 ui.separator();
                 ui.checkbox(&mut self.chromatogram_detached, "Detach chromatogram");
                 ui.checkbox(&mut self.spectrum_detached, "Detach spectrum");
+                ui.checkbox(&mut self.show_ms2_panel, "MS2 panel");
+                ui.checkbox(&mut self.show_peak_labels, "Peak labels");
+                ui.label("MS2 ppm:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ms2_match_ppm_input).desired_width(56.0),
+                );
                 ui.checkbox(&mut self.show_grid, "Grid");
             });
 
             if let Some(error) = &self.load_error {
+                ui.colored_label(egui::Color32::from_rgb(180, 64, 32), error);
+            }
+            if let Some(error) = &ms2_tolerance_error {
                 ui.colored_label(egui::Color32::from_rgb(180, 64, 32), error);
             }
         });
@@ -357,6 +391,26 @@ impl eframe::App for LcmsViewerApp {
             self.active_run_index = self.runs.len().saturating_sub(1);
         }
 
+        if self.show_ms2_panel {
+            egui::SidePanel::right("ms2_panel")
+                .resizable(true)
+                .default_width(430.0)
+                .min_width(300.0)
+                .show(ctx, |ui| {
+                    if let Some(active_workspace) = self.runs.get_mut(self.active_run_index) {
+                        if panels::ms2_spectrum_panel(
+                            ui,
+                            active_workspace,
+                            self.active_run_index,
+                            self.show_grid,
+                            self.show_peak_labels,
+                        ) {
+                            self.show_ms2_panel = false;
+                        }
+                    }
+                });
+        }
+
         show_plot_workspace(
             ctx,
             &mut self.runs,
@@ -365,6 +419,8 @@ impl eframe::App for LcmsViewerApp {
             &mut self.tic_trace_kind,
             self.run_display_mode,
             self.show_grid,
+            self.show_peak_labels,
+            ms2_match_tolerance,
             &mut self.chromatogram_zoom,
             &mut self.xic_state,
             self.dock_layout,
@@ -382,6 +438,8 @@ fn show_plot_workspace(
     tic_trace_kind: &mut TicTraceKind,
     run_display_mode: RunDisplayMode,
     show_grid: bool,
+    show_peak_labels: bool,
+    ms2_match_tolerance: Option<Tolerance>,
     chromatogram_zoom: &mut PlotZoomState,
     xic_state: &mut XicState,
     dock_layout: PlotDockLayout,
@@ -397,6 +455,8 @@ fn show_plot_workspace(
             tic_trace_kind,
             run_display_mode,
             show_grid,
+            show_peak_labels,
+            ms2_match_tolerance,
             chromatogram_zoom,
             xic_state,
             dock_layout,
@@ -411,6 +471,7 @@ fn show_plot_workspace(
                     tic_trace_kind,
                     run_display_mode,
                     show_grid,
+                    show_peak_labels,
                     chromatogram_zoom,
                     xic_state,
                 );
@@ -426,6 +487,8 @@ fn show_plot_workspace(
                         chromatogram_mode,
                         *tic_trace_kind,
                         show_grid,
+                        show_peak_labels,
+                        ms2_match_tolerance,
                         xic_state,
                     );
                 }
@@ -456,6 +519,7 @@ fn show_plot_workspace(
                     tic_trace_kind,
                     run_display_mode,
                     show_grid,
+                    show_peak_labels,
                     chromatogram_zoom,
                     xic_state,
                 );
@@ -477,6 +541,8 @@ fn show_plot_workspace(
                         chromatogram_mode,
                         *tic_trace_kind,
                         show_grid,
+                        show_peak_labels,
+                        ms2_match_tolerance,
                         xic_state,
                     );
                 }
@@ -492,6 +558,8 @@ fn show_split_workspace(
     tic_trace_kind: &mut TicTraceKind,
     run_display_mode: RunDisplayMode,
     show_grid: bool,
+    show_peak_labels: bool,
+    ms2_match_tolerance: Option<Tolerance>,
     chromatogram_zoom: &mut PlotZoomState,
     xic_state: &mut XicState,
     dock_layout: PlotDockLayout,
@@ -511,6 +579,7 @@ fn show_split_workspace(
                         tic_trace_kind,
                         run_display_mode,
                         show_grid,
+                        show_peak_labels,
                         chromatogram_zoom,
                         xic_state,
                     );
@@ -524,6 +593,8 @@ fn show_split_workspace(
                         chromatogram_mode,
                         *tic_trace_kind,
                         show_grid,
+                        show_peak_labels,
+                        ms2_match_tolerance,
                         xic_state,
                     );
                 }
@@ -543,6 +614,7 @@ fn show_split_workspace(
                         tic_trace_kind,
                         run_display_mode,
                         show_grid,
+                        show_peak_labels,
                         chromatogram_zoom,
                         xic_state,
                     );
@@ -556,6 +628,8 @@ fn show_split_workspace(
                         chromatogram_mode,
                         *tic_trace_kind,
                         show_grid,
+                        show_peak_labels,
+                        ms2_match_tolerance,
                         xic_state,
                     );
                 }
@@ -575,6 +649,7 @@ fn show_split_workspace(
                         tic_trace_kind,
                         run_display_mode,
                         show_grid,
+                        show_peak_labels,
                         chromatogram_zoom,
                         xic_state,
                     );
@@ -588,6 +663,8 @@ fn show_split_workspace(
                         chromatogram_mode,
                         *tic_trace_kind,
                         show_grid,
+                        show_peak_labels,
+                        ms2_match_tolerance,
                         xic_state,
                     );
                 }
@@ -607,6 +684,7 @@ fn show_split_workspace(
                         tic_trace_kind,
                         run_display_mode,
                         show_grid,
+                        show_peak_labels,
                         chromatogram_zoom,
                         xic_state,
                     );
@@ -620,6 +698,8 @@ fn show_split_workspace(
                         chromatogram_mode,
                         *tic_trace_kind,
                         show_grid,
+                        show_peak_labels,
+                        ms2_match_tolerance,
                         xic_state,
                     );
                 }
