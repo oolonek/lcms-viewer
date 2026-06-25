@@ -58,6 +58,51 @@ impl MzRange {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureQuery {
+    pub mz_range: MzRange,
+    pub target_rt_minutes: f64,
+    pub rt_tolerance_minutes: f64,
+}
+
+impl FeatureQuery {
+    pub fn new(
+        mz_range: MzRange,
+        target_rt_minutes: f64,
+        rt_tolerance_minutes: f64,
+    ) -> Option<Self> {
+        if !target_rt_minutes.is_finite() || !rt_tolerance_minutes.is_finite() {
+            return None;
+        }
+        if rt_tolerance_minutes <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            mz_range,
+            target_rt_minutes,
+            rt_tolerance_minutes,
+        })
+    }
+
+    pub fn rt_range(self) -> (f64, f64) {
+        (
+            self.target_rt_minutes - self.rt_tolerance_minutes,
+            self.target_rt_minutes + self.rt_tolerance_minutes,
+        )
+    }
+
+    pub fn label(self) -> String {
+        let (min_rt, max_rt) = self.rt_range();
+        format!(
+            "{} @ {:.3} min ({:.3}-{:.3} min)",
+            self.mz_range.label(),
+            self.target_rt_minutes,
+            min_rt,
+            max_rt
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExtractedIonChromatogram {
     pub points: Vec<[f64; 2]>,
@@ -69,6 +114,17 @@ impl ExtractedIonChromatogram {
         let index = self.scan_ordinals.binary_search(&ordinal).ok()?;
         self.points.get(index).copied()
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FeatureMeasurement {
+    pub apex_rt_minutes: Option<f64>,
+    pub peak_height: f64,
+    pub matched_rt_minutes: Option<f64>,
+    pub matched_peak_height: f64,
+    pub peak_area: f64,
+    pub point_count: usize,
+    pub trace_points: Vec<[f64; 2]>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -107,6 +163,20 @@ impl LoadedRun {
         self.metadata
             .source_file_name()
             .unwrap_or(self.display_name.as_str())
+    }
+
+    pub fn run_timestamp_label(&self) -> Option<String> {
+        self.metadata
+            .run_description()
+            .and_then(|run_description| run_description.start_time.as_ref())
+            .map(|timestamp| timestamp.to_rfc3339())
+    }
+
+    pub fn run_timestamp_axis_label(&self) -> Option<String> {
+        self.metadata
+            .run_description()
+            .and_then(|run_description| run_description.start_time.as_ref())
+            .map(|timestamp| timestamp.format("%m-%d\n%H:%M").to_string())
     }
 
     pub fn tic_points(&self, kind: TicTraceKind) -> Vec<[f64; 2]> {
@@ -174,6 +244,12 @@ impl LoadedRun {
             points,
             scan_ordinals,
         }
+    }
+
+    pub fn quantify_feature(&self, kind: TicTraceKind, query: FeatureQuery) -> FeatureMeasurement {
+        let trace = self.extract_base_peak_chromatogram(kind, query.mz_range);
+        let (min_rt, max_rt) = query.rt_range();
+        quantify_trace_in_rt_window(&trace.points, min_rt, max_rt, query.target_rt_minutes)
     }
 
     pub fn nearest_associated_ms2_for_peak(
@@ -286,9 +362,149 @@ fn base_peak_intensity_in_window(scan: &Spectrum, window: MzRange) -> f32 {
         })
 }
 
+fn quantify_trace_in_rt_window(
+    points: &[[f64; 2]],
+    min_rt: f64,
+    max_rt: f64,
+    target_rt: f64,
+) -> FeatureMeasurement {
+    let trace_points = clipped_trace_points(points, min_rt, max_rt);
+    let point_count = trace_points.len();
+
+    let apex = trace_points
+        .iter()
+        .copied()
+        .max_by(|a, b| a[1].total_cmp(&b[1]));
+    let peak_height = apex.map(|point| point[1]).unwrap_or_default();
+    let apex_rt_minutes = apex.map(|point| point[0]);
+    let matched = closest_feature_peak(&trace_points, target_rt);
+    let matched_rt_minutes = matched.map(|point| point[0]);
+    let matched_peak_height = matched.map(|point| point[1]).unwrap_or_default();
+    let peak_area = trace_points
+        .windows(2)
+        .map(|window| {
+            let left = window[0];
+            let right = window[1];
+            (right[0] - left[0]) * (left[1] + right[1]) * 0.5
+        })
+        .sum();
+
+    FeatureMeasurement {
+        apex_rt_minutes,
+        peak_height,
+        matched_rt_minutes,
+        matched_peak_height,
+        peak_area,
+        point_count,
+        trace_points,
+    }
+}
+
+fn clipped_trace_points(points: &[[f64; 2]], min_rt: f64, max_rt: f64) -> Vec<[f64; 2]> {
+    if points.is_empty() || !min_rt.is_finite() || !max_rt.is_finite() || max_rt <= min_rt {
+        return Vec::new();
+    }
+
+    let mut clipped = Vec::new();
+
+    if let Some(y) = interpolate_trace_y(points, min_rt) {
+        clipped.push([min_rt, y]);
+    }
+
+    for point in points {
+        if point[0] >= min_rt && point[0] <= max_rt {
+            if clipped
+                .last()
+                .is_none_or(|last| (last[0] - point[0]).abs() > f64::EPSILON)
+            {
+                clipped.push(*point);
+            } else if let Some(last) = clipped.last_mut() {
+                *last = *point;
+            }
+        }
+    }
+
+    if let Some(y) = interpolate_trace_y(points, max_rt) {
+        if clipped
+            .last()
+            .is_none_or(|last| (last[0] - max_rt).abs() > f64::EPSILON)
+        {
+            clipped.push([max_rt, y]);
+        } else if let Some(last) = clipped.last_mut() {
+            *last = [max_rt, y];
+        }
+    }
+
+    clipped
+}
+
+fn interpolate_trace_y(points: &[[f64; 2]], target_rt: f64) -> Option<f64> {
+    let first = *points.first()?;
+    let last = *points.last()?;
+    if target_rt < first[0] || target_rt > last[0] {
+        return None;
+    }
+
+    for point in points {
+        if (point[0] - target_rt).abs() <= f64::EPSILON {
+            return Some(point[1]);
+        }
+    }
+
+    for window in points.windows(2) {
+        let [left, right] = window else {
+            continue;
+        };
+        let x0 = left[0];
+        let x1 = right[0];
+        if target_rt < x0.min(x1) || target_rt > x0.max(x1) {
+            continue;
+        }
+        if (x1 - x0).abs() <= f64::EPSILON {
+            return Some(left[1].max(right[1]));
+        }
+        let t = (target_rt - x0) / (x1 - x0);
+        return Some(left[1] + (right[1] - left[1]) * t);
+    }
+
+    None
+}
+
+fn closest_feature_peak(points: &[[f64; 2]], target_rt: f64) -> Option<[f64; 2]> {
+    let mut local_maxima = points
+        .iter()
+        .enumerate()
+        .filter_map(|(index, point)| {
+            let left = index
+                .checked_sub(1)
+                .and_then(|prev| points.get(prev))
+                .map(|value| value[1]);
+            let right = points.get(index + 1).map(|value| value[1]);
+            let is_local_max = left.is_none_or(|value| point[1] >= value)
+                && right.is_none_or(|value| point[1] >= value);
+            is_local_max.then_some(*point)
+        })
+        .collect::<Vec<_>>();
+
+    if local_maxima.is_empty() {
+        local_maxima.extend(points.iter().copied());
+    }
+
+    local_maxima.into_iter().min_by(|a, b| {
+        let rt_cmp = (a[0] - target_rt)
+            .abs()
+            .total_cmp(&(b[0] - target_rt).abs());
+        if rt_cmp.is_eq() {
+            b[1].total_cmp(&a[1])
+        } else {
+            rt_cmp
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{LoadedRun, MzRange, RunMetrics, TicTraceKind};
+    use super::{FeatureQuery, LoadedRun, MzRange, RunMetrics, TicTraceKind};
     use mzdata::spectrum::{IsolationWindow, Precursor, Spectrum};
     use mzpeaks::Tolerance;
     use mzpeaks::peak::CentroidPeak;
@@ -419,6 +635,68 @@ mod tests {
         assert_eq!(
             run.nearest_associated_ms2_for_peak(0, 250.0, Tolerance::Da(0.1)),
             None
+        );
+    }
+
+    #[test]
+    fn quantify_feature_reports_height_area_and_apex() {
+        let mut scans = vec![
+            Spectrum::default(),
+            Spectrum::default(),
+            Spectrum::default(),
+        ];
+        for (index, scan) in scans.iter_mut().enumerate() {
+            scan.description.ms_level = 1;
+            scan.description.index = index;
+            scan.description
+                .acquisition
+                .first_scan_mut()
+                .unwrap()
+                .start_time = index as f64 + 1.0;
+        }
+
+        scans[0].peaks = Some(
+            vec![CentroidPeak::new(100.0, 10.0, 0)]
+                .into_iter()
+                .collect(),
+        );
+        scans[1].peaks = Some(
+            vec![CentroidPeak::new(100.0, 30.0, 0)]
+                .into_iter()
+                .collect(),
+        );
+        scans[2].peaks = Some(
+            vec![CentroidPeak::new(100.0, 20.0, 0)]
+                .into_iter()
+                .collect(),
+        );
+
+        let run = LoadedRun {
+            display_name: "test".to_string(),
+            metadata: Default::default(),
+            metrics: RunMetrics {
+                total_scans: 3,
+                ms1_scans: 3,
+                msn_scans: 0,
+                rt_range_minutes: Some((1.0, 3.0)),
+            },
+            chromatogram: None,
+            ms1_scan_ordinals: vec![0, 1, 2],
+            scans,
+            scan_summaries: Vec::new(),
+        };
+
+        let query = FeatureQuery::new(MzRange::new(99.99, 100.01).unwrap(), 2.0, 0.6).unwrap();
+        let measurement = run.quantify_feature(TicTraceKind::Ms1Only, query);
+
+        assert_eq!(measurement.apex_rt_minutes, Some(2.0));
+        assert_eq!(measurement.peak_height, 30.0);
+        assert_eq!(measurement.matched_rt_minutes, Some(2.0));
+        assert_eq!(measurement.matched_peak_height, 30.0);
+        assert!((measurement.peak_area - 30.6).abs() < 1e-6);
+        assert_eq!(
+            measurement.trace_points,
+            vec![[1.4, 18.0], [2.0, 30.0], [2.6, 24.0]]
         );
     }
 }

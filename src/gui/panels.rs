@@ -1,10 +1,13 @@
 use eframe::egui::{self, Align2, Color32, PointerButton, RichText, Stroke, TextStyle};
-use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotResponse};
+use egui_plot::{
+    BoxElem, BoxPlot, BoxSpread, Legend, Line, Plot, PlotBounds, PlotPoint, PlotResponse, Points,
+};
 use mzdata::{meta::MSDataFileMetadata, spectrum::SpectrumLike};
 
-use crate::domain::{MzRange, TicTraceKind};
+use crate::domain::{FeatureMeasurement, MzRange, TicTraceKind};
 use crate::gui::{
-    ChromatogramMode, HorizontalDragState, PlotZoomState, RunDisplayMode, RunWorkspace, XicState,
+    AnalysisTab, ChromatogramMode, FeatureState, HorizontalDragState, PlotZoomState, QcPlotScale,
+    QcRunLabelMode, QcState, RunDisplayMode, RunWorkspace, XicState,
 };
 
 const RUN_COLORS: [Color32; 8] = [
@@ -43,7 +46,7 @@ pub fn run_sidebar(ui: &mut egui::Ui, runs: &mut Vec<RunWorkspace>, active_run_i
     egui::ScrollArea::vertical()
         .max_height(180.0)
         .show(ui, |ui| {
-            for (index, workspace) in runs.iter().enumerate() {
+            for (index, workspace) in runs.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     let label = format!(
                         "{}  ({})",
@@ -55,6 +58,7 @@ pub fn run_sidebar(ui: &mut egui::Ui, runs: &mut Vec<RunWorkspace>, active_run_i
                     {
                         *active_run_index = index;
                     }
+                    ui.checkbox(&mut workspace.include_in_qc, "QC");
                     if ui.small_button("Remove").clicked() {
                         remove_index = Some(index);
                     }
@@ -139,6 +143,169 @@ pub fn run_sidebar(ui: &mut egui::Ui, runs: &mut Vec<RunWorkspace>, active_run_i
             }
         }
     });
+}
+
+pub fn analysis_panel(
+    ui: &mut egui::Ui,
+    runs: &[RunWorkspace],
+    active_run_index: usize,
+    analysis_tab: &mut AnalysisTab,
+    feature_state: &mut FeatureState,
+    qc_state: &mut QcState,
+    show_grid: bool,
+) {
+    ui.horizontal(|ui| {
+        ui.heading("Analysis");
+        ui.separator();
+        ui.selectable_value(
+            analysis_tab,
+            AnalysisTab::FeatureReport,
+            AnalysisTab::FeatureReport.label(),
+        );
+        ui.selectable_value(analysis_tab, AnalysisTab::QcSst, AnalysisTab::QcSst.label());
+    });
+    ui.separator();
+
+    match *analysis_tab {
+        AnalysisTab::FeatureReport => {
+            feature_report_tab(ui, runs, active_run_index, feature_state, show_grid)
+        }
+        AnalysisTab::QcSst => qc_sst_panel(ui, runs, active_run_index, qc_state, show_grid),
+    }
+}
+
+fn feature_report_tab(
+    ui: &mut egui::Ui,
+    runs: &[RunWorkspace],
+    active_run_index: usize,
+    feature_state: &mut FeatureState,
+    show_grid: bool,
+) {
+    ui.heading("Feature Report");
+    ui.label("Quantify a feature by m/z and RT tolerance across all loaded runs.");
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("m/z");
+        ui.add(egui::TextEdit::singleline(&mut feature_state.center_mz_input).desired_width(90.0));
+        ui.label("ppm");
+        ui.add(egui::TextEdit::singleline(&mut feature_state.ppm_input).desired_width(56.0));
+        ui.label("RT");
+        ui.add(egui::TextEdit::singleline(&mut feature_state.rt_input).desired_width(72.0));
+        ui.label("RT tol");
+        ui.add(
+            egui::TextEdit::singleline(&mut feature_state.rt_tolerance_input).desired_width(64.0),
+        );
+        ui.label("Scans:");
+        ui.selectable_value(
+            &mut feature_state.scan_kind,
+            TicTraceKind::AllScans,
+            TicTraceKind::AllScans.label(),
+        );
+        ui.selectable_value(
+            &mut feature_state.scan_kind,
+            TicTraceKind::Ms1Only,
+            TicTraceKind::Ms1Only.label(),
+        );
+        if ui.button("Use selected RT").clicked()
+            && let Some(workspace) = runs.get(active_run_index)
+            && let Some(scan) = workspace.run.scan(workspace.selected_scan_ordinal)
+        {
+            feature_state.rt_input = format!("{:.4}", scan.start_time());
+        }
+        if ui.button("Quantify").clicked() {
+            if let Err(error) = feature_state.apply_inputs() {
+                feature_state.error = Some(error);
+            }
+        }
+        if ui.button("Clear").clicked() {
+            feature_state.clear();
+        }
+    });
+
+    if let Some(error) = &feature_state.error {
+        ui.colored_label(Color32::from_rgb(180, 64, 32), error);
+    }
+
+    if let Some(query) = feature_state.active_query {
+        ui.label(format!("Active feature: {}", query.label()));
+
+        let measurements = runs
+            .iter()
+            .enumerate()
+            .map(|(run_index, workspace)| {
+                (
+                    run_index,
+                    workspace.run.display_name.clone(),
+                    workspace
+                        .run
+                        .quantify_feature(feature_state.scan_kind, query),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        if !measurements.is_empty() {
+            let max_height = measurements
+                .iter()
+                .fold(0.0_f64, |acc, (_, _, measurement)| {
+                    acc.max(measurement.peak_height)
+                });
+            let max_area = measurements
+                .iter()
+                .fold(0.0_f64, |acc, (_, _, measurement)| {
+                    acc.max(measurement.peak_area)
+                });
+
+            egui::ScrollArea::vertical()
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("feature_measurements_grid")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.strong("Run");
+                            ui.strong("Apex RT");
+                            ui.strong("Match RT");
+                            ui.strong("Height");
+                            ui.strong("Match H");
+                            ui.strong("Area");
+                            ui.strong("Height %");
+                            ui.strong("Area %");
+                            ui.strong("Pts");
+                            ui.end_row();
+
+                            for (_, label, measurement) in &measurements {
+                                ui.label(label);
+                                ui.label(
+                                    measurement
+                                        .apex_rt_minutes
+                                        .map(|rt| format!("{:.3}", rt))
+                                        .unwrap_or_else(|| "-".to_owned()),
+                                );
+                                ui.label(
+                                    measurement
+                                        .matched_rt_minutes
+                                        .map(|rt| format!("{:.3}", rt))
+                                        .unwrap_or_else(|| "-".to_owned()),
+                                );
+                                ui.label(format!("{:.3e}", measurement.peak_height));
+                                ui.label(format!("{:.3e}", measurement.matched_peak_height));
+                                ui.label(format!("{:.3e}", measurement.peak_area));
+                                ui.label(relative_percent(measurement.peak_height, max_height));
+                                ui.label(relative_percent(measurement.peak_area, max_area));
+                                ui.label(measurement.point_count.to_string());
+                                ui.end_row();
+                            }
+                        });
+                });
+
+            ui.add_space(8.0);
+            ui.label(
+                "Relative feature intensity distribution inside the RT window (% of strongest run apex).",
+            );
+            feature_boxplot(ui, &measurements, show_grid);
+        }
+    } else {
+        ui.label("Enter a feature definition and click Quantify.");
+    }
 }
 
 pub fn chromatogram_panel(
@@ -338,6 +505,8 @@ pub fn spectrum_panel(
     show_peak_labels: bool,
     ms2_match_tolerance: Option<mzpeaks::Tolerance>,
     xic_state: &mut XicState,
+    qc_state: &mut QcState,
+    show_ms2_panel: &mut bool,
 ) {
     ui.add_space(8.0);
     ui.separator();
@@ -357,7 +526,7 @@ pub fn spectrum_panel(
         RichText::new(scan_summary(workspace.selected_scan_ordinal, scan, summary)).monospace(),
     );
     ui.label(
-        "Drag to zoom. Shift-drag horizontally to define an XIC window. Double-click to reset.",
+        "Drag to zoom. Shift-drag horizontally to define an XIC window. Right-click a peak for MS2/QC actions. Double-click to reset.",
     );
 
     let spectrum_color = run_color(run_index);
@@ -403,32 +572,62 @@ pub fn spectrum_panel(
         }
     }
 
+    let peaks: Vec<(f64, f64)> = scan
+        .peaks()
+        .iter()
+        .map(|peak| (peak.mz, f64::from(peak.intensity)))
+        .collect();
     let mut pending_ms2_selection = None;
     let mut clear_ms2_selection = false;
-    if plot_response.response.clicked_by(PointerButton::Secondary)
-        && scan.ms_level() == 1
-        && let Some(tolerance) = ms2_match_tolerance
-        && let Some(pointer) = plot_response
+    if plot_response.response.secondary_clicked() {
+        workspace.spectrum_context_peak = plot_response
             .response
             .interact_pointer_pos()
             .map(|position| plot_response.transform.value_from_position(position))
-    {
-        let peaks: Vec<(f64, f64)> = scan
-            .peaks()
-            .iter()
-            .map(|peak| (peak.mz, f64::from(peak.intensity)))
-            .collect();
-        if let Some((mz, _)) = nearest_spectrum_peak(&peaks, pointer.x)
-            && let Some(ms2_ordinal) = workspace.run.nearest_associated_ms2_for_peak(
-                workspace.selected_scan_ordinal,
-                mz,
-                tolerance,
-            )
-        {
-            pending_ms2_selection = Some(ms2_ordinal);
-        } else {
-            clear_ms2_selection = true;
+            .and_then(|pointer| nearest_spectrum_peak(&peaks, pointer.x));
+    }
+    let mut clear_context_peak = false;
+    plot_response.response.context_menu(|ui| {
+        let Some((mz, _)) = workspace.spectrum_context_peak else {
+            ui.label("No peak under cursor.");
+            return;
+        };
+
+        if scan.ms_level() == 1 {
+            if ui
+                .add_enabled(
+                    ms2_match_tolerance.is_some(),
+                    egui::Button::new("Show closest MS2"),
+                )
+                .clicked()
+            {
+                if let Some(tolerance) = ms2_match_tolerance
+                    && let Some(ms2_ordinal) = workspace.run.nearest_associated_ms2_for_peak(
+                        workspace.selected_scan_ordinal,
+                        mz,
+                        tolerance,
+                    )
+                {
+                    pending_ms2_selection = Some(ms2_ordinal);
+                    *show_ms2_panel = true;
+                } else {
+                    clear_ms2_selection = true;
+                }
+                clear_context_peak = true;
+                ui.close();
+            }
         }
+
+        if ui.button("Add feature to QC table").clicked() {
+            if let Err(error) = qc_state.add_feature_from_peak(mz, scan.start_time()) {
+                qc_state.error = Some(error);
+            }
+            clear_context_peak = true;
+            ui.close();
+        }
+    });
+    if clear_context_peak || !plot_response.response.context_menu_opened() {
+        workspace.spectrum_context_peak = None;
     }
 
     if let Some(window) =
@@ -667,6 +866,464 @@ fn scan_summary(
         summary.base_peak.mz,
         summary.base_peak.intensity,
     )
+}
+
+fn feature_boxplot(
+    ui: &mut egui::Ui,
+    measurements: &[(usize, String, FeatureMeasurement)],
+    show_grid: bool,
+) {
+    let max_height = measurements
+        .iter()
+        .fold(0.0_f64, |acc, (_, _, measurement)| {
+            acc.max(measurement.peak_height)
+        })
+        .max(1.0);
+    let boxes = measurements
+        .iter()
+        .enumerate()
+        .filter_map(|(position, (run_index, label, measurement))| {
+            feature_box_spread(&measurement.trace_points, max_height).map(|spread| {
+                BoxElem::new(position as f64 + 1.0, spread)
+                    .name(label)
+                    .fill(run_color(*run_index).linear_multiply(0.20))
+                    .stroke(Stroke::new(1.5, run_color(*run_index)))
+                    .box_width(0.55)
+                    .whisker_width(0.30)
+            })
+        })
+        .collect::<Vec<_>>();
+
+    if boxes.is_empty() {
+        ui.label("No feature signal was detected in the selected RT window.");
+        return;
+    }
+
+    let plot_height = ui.available_height().max(160.0);
+    Plot::new("feature_boxplot")
+        .height(plot_height)
+        .show_grid(show_grid)
+        .show_x(false)
+        .show_y(false)
+        .allow_drag(false)
+        .allow_scroll(false)
+        .allow_zoom(false)
+        .allow_axis_zoom_drag(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .show(ui, |plot_ui| {
+            plot_ui.box_plot(BoxPlot::new("Feature intensity", boxes).vertical());
+        });
+
+    ui.horizontal_wrapped(|ui| {
+        for (position, (run_index, label, _)) in measurements.iter().enumerate() {
+            ui.colored_label(
+                run_color(*run_index),
+                format!("{}: {}", position + 1, label),
+            );
+        }
+    });
+}
+
+fn qc_sst_panel(
+    ui: &mut egui::Ui,
+    runs: &[RunWorkspace],
+    active_run_index: usize,
+    qc_state: &mut QcState,
+    show_grid: bool,
+) {
+    ui.heading("QC / SST");
+    ui.label("Build a feature table and compare relative peak heights across the selected runs.");
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Label");
+        ui.add(egui::TextEdit::singleline(&mut qc_state.label_input).desired_width(110.0));
+        ui.label("m/z");
+        ui.add(egui::TextEdit::singleline(&mut qc_state.center_mz_input).desired_width(90.0));
+        ui.label("ppm");
+        ui.add(egui::TextEdit::singleline(&mut qc_state.ppm_input).desired_width(56.0));
+        ui.label("RT");
+        ui.add(egui::TextEdit::singleline(&mut qc_state.rt_input).desired_width(72.0));
+        ui.label("RT tol");
+        ui.add(egui::TextEdit::singleline(&mut qc_state.rt_tolerance_input).desired_width(64.0));
+        ui.label("Scans:");
+        ui.selectable_value(
+            &mut qc_state.scan_kind,
+            TicTraceKind::AllScans,
+            TicTraceKind::AllScans.label(),
+        );
+        ui.selectable_value(
+            &mut qc_state.scan_kind,
+            TicTraceKind::Ms1Only,
+            TicTraceKind::Ms1Only.label(),
+        );
+        if ui.button("Use selected RT").clicked()
+            && let Some(workspace) = runs.get(active_run_index)
+            && let Some(scan) = workspace.run.scan(workspace.selected_scan_ordinal)
+        {
+            qc_state.rt_input = format!("{:.4}", scan.start_time());
+        }
+        if ui.button("Add feature").clicked() {
+            if let Err(error) = qc_state.add_feature_from_inputs() {
+                qc_state.error = Some(error);
+            }
+        }
+        if ui.button("Clear list").clicked() {
+            qc_state.clear_features();
+        }
+    });
+
+    if let Some(error) = &qc_state.error {
+        ui.colored_label(Color32::from_rgb(180, 64, 32), error);
+    }
+
+    let selected_runs = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, workspace)| workspace.include_in_qc)
+        .collect::<Vec<_>>();
+
+    ui.label(format!(
+        "QC runs selected: {} / {}",
+        selected_runs.len(),
+        runs.len()
+    ));
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Plot scale:");
+        ui.selectable_value(
+            &mut qc_state.plot_scale,
+            QcPlotScale::Raw,
+            QcPlotScale::Raw.label(),
+        );
+        ui.selectable_value(
+            &mut qc_state.plot_scale,
+            QcPlotScale::RelativePercentMax,
+            QcPlotScale::RelativePercentMax.label(),
+        );
+        ui.separator();
+        ui.label("Run labels:");
+        ui.selectable_value(
+            &mut qc_state.run_label_mode,
+            QcRunLabelMode::SampleName,
+            QcRunLabelMode::SampleName.label(),
+        );
+        ui.selectable_value(
+            &mut qc_state.run_label_mode,
+            QcRunLabelMode::Timestamp,
+            QcRunLabelMode::Timestamp.label(),
+        );
+        ui.separator();
+        if ui.button("Show all").clicked() {
+            for feature in &mut qc_state.features {
+                feature.enabled = true;
+            }
+        }
+        if ui.button("Hide all").clicked() {
+            for feature in &mut qc_state.features {
+                feature.enabled = false;
+            }
+        }
+    });
+
+    if qc_state.features.is_empty() {
+        ui.label("Add one or more QC features.");
+        return;
+    }
+
+    let mut remove_feature = None;
+    egui::CollapsingHeader::new("Feature Table")
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::Grid::new("qc_feature_table")
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Show");
+                    ui.strong("Feature");
+                    ui.strong("m/z window");
+                    ui.strong("RT");
+                    ui.strong("RT tol");
+                    ui.end_row();
+
+                    for (index, feature) in qc_state.features.iter_mut().enumerate() {
+                        ui.checkbox(&mut feature.enabled, "");
+                        ui.colored_label(feature_color(index), &feature.label);
+                        ui.label(feature.query.mz_range.label());
+                        ui.label(format!("{:.3}", feature.query.target_rt_minutes));
+                        ui.label(format!("{:.3}", feature.query.rt_tolerance_minutes));
+                        if ui.small_button("Remove").clicked() {
+                            remove_feature = Some(index);
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+
+    if let Some(index) = remove_feature {
+        qc_state.features.remove(index);
+    }
+
+    if selected_runs.is_empty() {
+        ui.label("Select one or more runs with the `QC` checkbox in the left sidebar.");
+        return;
+    }
+
+    let summary = qc_summary(selected_runs.as_slice(), qc_state);
+
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new("Run Summary Table")
+        .default_open(false)
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                egui::Grid::new("qc_relative_grid")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Run");
+                        for feature in &qc_state.features {
+                            ui.strong(&feature.label);
+                        }
+                        ui.end_row();
+
+                        for (run_index, workspace) in
+                            runs.iter().enumerate().filter(|(_, w)| w.include_in_qc)
+                        {
+                            ui.colored_label(
+                                run_color(run_index),
+                                qc_run_label(workspace, qc_state.run_label_mode),
+                            );
+                            if let Some(values) =
+                                summary.iter().find(|(index, _)| *index == run_index)
+                            {
+                                let normalized = normalized_qc_values(&summary, values.1.len());
+                                for (feature_index, value) in values.1.iter().enumerate() {
+                                    let display = match qc_state.plot_scale {
+                                        QcPlotScale::Raw => *value,
+                                        QcPlotScale::RelativePercentMax => normalized
+                                            .iter()
+                                            .find(|(index, _)| *index == run_index)
+                                            .map(|(_, per_feature)| per_feature[feature_index])
+                                            .unwrap_or_default(),
+                                    };
+                                    ui.label(match qc_state.plot_scale {
+                                        QcPlotScale::Raw => format!("{:.2e}", display),
+                                        QcPlotScale::RelativePercentMax => {
+                                            format!("{:.1}", display)
+                                        }
+                                    });
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
+
+    ui.add_space(8.0);
+    ui.label("Closest-feature peak height trend across runs.");
+    qc_summary_plot(
+        ui,
+        runs,
+        &summary,
+        &qc_state.features,
+        qc_state.plot_scale,
+        qc_state.run_label_mode,
+        show_grid,
+    );
+}
+
+fn qc_summary(
+    selected_runs: &[(usize, &RunWorkspace)],
+    qc_state: &QcState,
+) -> Vec<(usize, Vec<f64>)> {
+    selected_runs
+        .iter()
+        .map(|(run_index, workspace)| {
+            let values = qc_state
+                .features
+                .iter()
+                .map(|feature| {
+                    workspace
+                        .run
+                        .quantify_feature(qc_state.scan_kind, feature.query)
+                        .matched_peak_height
+                })
+                .collect::<Vec<_>>();
+            (*run_index, values)
+        })
+        .collect::<Vec<_>>()
+}
+
+fn qc_summary_plot(
+    ui: &mut egui::Ui,
+    runs: &[RunWorkspace],
+    summary: &[(usize, Vec<f64>)],
+    features: &[crate::gui::QcFeature],
+    plot_scale: QcPlotScale,
+    run_label_mode: QcRunLabelMode,
+    show_grid: bool,
+) {
+    if summary.is_empty() || features.is_empty() {
+        return;
+    }
+
+    let visible_features = features
+        .iter()
+        .enumerate()
+        .filter(|(_, feature)| feature.enabled)
+        .collect::<Vec<_>>();
+    if visible_features.is_empty() {
+        ui.label("Enable at least one feature to plot.");
+        return;
+    }
+
+    let normalized = normalized_qc_values(summary, features.len());
+    let x_axis_labels = summary
+        .iter()
+        .enumerate()
+        .map(|(position, (run_index, _))| {
+            let label = runs
+                .get(*run_index)
+                .map(|workspace| qc_run_axis_label(workspace, run_label_mode))
+                .unwrap_or_else(|| format!("R{}", position + 1));
+            (position as i64 + 1, label)
+        })
+        .collect::<Vec<_>>();
+    let plot_height = ui.available_height().max(180.0);
+
+    Plot::new("qc_summary_plot")
+        .height(plot_height)
+        .show_grid(show_grid)
+        .show_x(true)
+        .show_y(true)
+        .x_axis_label("Run")
+        .x_axis_formatter(move |mark, _range| {
+            let key = mark.value.round() as i64;
+            if (mark.value - key as f64).abs() <= 0.25 {
+                x_axis_labels
+                    .iter()
+                    .find(|(index, _)| *index == key)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        })
+        .allow_drag(false)
+        .allow_scroll(false)
+        .allow_zoom(false)
+        .allow_axis_zoom_drag(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .show(ui, |plot_ui| {
+            for (feature_index, feature) in &visible_features {
+                let series = summary
+                    .iter()
+                    .enumerate()
+                    .map(|(position, (_, values))| {
+                        let y = match plot_scale {
+                            QcPlotScale::Raw => values[*feature_index],
+                            QcPlotScale::RelativePercentMax => {
+                                normalized[position].1[*feature_index]
+                            }
+                        };
+                        [position as f64 + 1.0, y]
+                    })
+                    .collect::<Vec<_>>();
+                let color = feature_color(*feature_index);
+                plot_ui.line(
+                    Line::new(feature.label.clone(), series.clone())
+                        .color(color)
+                        .width(2.0),
+                );
+                plot_ui.points(Points::new(String::new(), series).color(color).radius(4.0));
+            }
+        });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Visible features:");
+        for (index, feature) in visible_features {
+            ui.colored_label(feature_color(index), &feature.label);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Runs:");
+        for (position, (run_index, _)) in summary.iter().enumerate() {
+            let name = runs
+                .get(*run_index)
+                .map(|workspace| qc_run_label(workspace, run_label_mode))
+                .unwrap_or_else(|| "unknown".to_owned());
+            ui.colored_label(
+                run_color(*run_index),
+                format!("R{}: {}", position + 1, name),
+            );
+        }
+    });
+}
+
+fn normalized_qc_values(
+    summary: &[(usize, Vec<f64>)],
+    feature_count: usize,
+) -> Vec<(usize, Vec<f64>)> {
+    let mut normalized = summary.to_vec();
+    for feature_index in 0..feature_count {
+        let max_value = normalized
+            .iter()
+            .fold(0.0_f64, |acc, (_, values)| acc.max(values[feature_index]));
+        for (_, values) in &mut normalized {
+            values[feature_index] = if max_value > 0.0 {
+                values[feature_index] / max_value * 100.0
+            } else {
+                0.0
+            };
+        }
+    }
+    normalized
+}
+
+fn feature_box_spread(points: &[[f64; 2]], normalization_height: f64) -> Option<BoxSpread> {
+    if points.is_empty() || normalization_height <= 0.0 {
+        return None;
+    }
+
+    let mut values = points
+        .iter()
+        .map(|point| point[1] / normalization_height * 100.0)
+        .filter(|value| value.is_finite())
+        .collect::<Vec<_>>();
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+
+    Some(BoxSpread::new(
+        *values.first()?,
+        percentile(&values, 0.25),
+        percentile(&values, 0.50),
+        percentile(&values, 0.75),
+        *values.last()?,
+    ))
+}
+
+fn percentile(sorted_values: &[f64], fraction: f64) -> f64 {
+    let last_index = sorted_values.len().saturating_sub(1);
+    let position = (last_index as f64) * fraction.clamp(0.0, 1.0);
+    let lower_index = position.floor() as usize;
+    let upper_index = position.ceil() as usize;
+    let lower = sorted_values[lower_index];
+    let upper = sorted_values[upper_index];
+    if lower_index == upper_index {
+        lower
+    } else {
+        let t = position - lower_index as f64;
+        lower + (upper - lower) * t
+    }
+}
+
+fn relative_percent(value: f64, max_value: f64) -> String {
+    if max_value > 0.0 {
+        format!("{:.1}", value / max_value * 100.0)
+    } else {
+        "0.0".to_owned()
+    }
 }
 
 fn format_precursor_label(precursor: &mzdata::spectrum::Precursor) -> String {
@@ -1498,6 +2155,30 @@ fn interpolate_y_at_x(left: &[f64; 2], right: &[f64; 2], x: f64) -> Option<f64> 
 
 fn run_color(run_index: usize) -> Color32 {
     RUN_COLORS[run_index % RUN_COLORS.len()]
+}
+
+fn feature_color(feature_index: usize) -> Color32 {
+    RUN_COLORS[(feature_index * 3) % RUN_COLORS.len()]
+}
+
+fn qc_run_label(workspace: &RunWorkspace, mode: QcRunLabelMode) -> String {
+    match mode {
+        QcRunLabelMode::SampleName => workspace.run.display_name.clone(),
+        QcRunLabelMode::Timestamp => workspace
+            .run
+            .run_timestamp_label()
+            .unwrap_or_else(|| workspace.run.display_name.clone()),
+    }
+}
+
+fn qc_run_axis_label(workspace: &RunWorkspace, mode: QcRunLabelMode) -> String {
+    match mode {
+        QcRunLabelMode::SampleName => workspace.run.display_name.clone(),
+        QcRunLabelMode::Timestamp => workspace
+            .run
+            .run_timestamp_axis_label()
+            .unwrap_or_else(|| workspace.run.display_name.clone()),
+    }
 }
 
 fn axis_padding(min: f64, max: f64, fraction: f64, fallback: f64) -> f64 {

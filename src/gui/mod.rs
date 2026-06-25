@@ -8,7 +8,7 @@ use egui_plot::PlotBounds;
 use mzpeaks::Tolerance;
 
 use crate::data::mzml::load_run_from_path;
-use crate::domain::{LoadedRun, MzRange, TicTraceKind};
+use crate::domain::{FeatureQuery, LoadedRun, MzRange, TicTraceKind};
 
 #[derive(Default)]
 pub(crate) struct PlotZoomState {
@@ -49,6 +49,36 @@ impl RunDisplayMode {
         match self {
             Self::Overlay => "Overlay",
             Self::Stacked => "Stacked",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AnalysisTab {
+    FeatureReport,
+    QcSst,
+}
+
+impl AnalysisTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FeatureReport => "Feature Report",
+            Self::QcSst => "QC / SST",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MainViewTab {
+    Viewer,
+    Analysis,
+}
+
+impl MainViewTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Viewer => "Viewer",
+            Self::Analysis => "Analysis",
         }
     }
 }
@@ -111,6 +141,168 @@ impl XicState {
     }
 }
 
+pub(crate) struct FeatureState {
+    pub active_query: Option<FeatureQuery>,
+    pub center_mz_input: String,
+    pub ppm_input: String,
+    pub rt_input: String,
+    pub rt_tolerance_input: String,
+    pub scan_kind: TicTraceKind,
+    pub error: Option<String>,
+}
+
+impl Default for FeatureState {
+    fn default() -> Self {
+        Self {
+            active_query: None,
+            center_mz_input: String::new(),
+            ppm_input: "10".to_owned(),
+            rt_input: String::new(),
+            rt_tolerance_input: "0.15".to_owned(),
+            scan_kind: TicTraceKind::Ms1Only,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct QcFeature {
+    pub label: String,
+    pub query: FeatureQuery,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QcPlotScale {
+    Raw,
+    RelativePercentMax,
+}
+
+impl QcPlotScale {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Raw => "Raw height",
+            Self::RelativePercentMax => "Relative %",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QcRunLabelMode {
+    SampleName,
+    Timestamp,
+}
+
+impl QcRunLabelMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SampleName => "Sample name",
+            Self::Timestamp => "Timestamp",
+        }
+    }
+}
+
+pub(crate) struct QcState {
+    pub features: Vec<QcFeature>,
+    pub label_input: String,
+    pub center_mz_input: String,
+    pub ppm_input: String,
+    pub rt_input: String,
+    pub rt_tolerance_input: String,
+    pub scan_kind: TicTraceKind,
+    pub plot_scale: QcPlotScale,
+    pub run_label_mode: QcRunLabelMode,
+    pub error: Option<String>,
+}
+
+impl Default for QcState {
+    fn default() -> Self {
+        Self {
+            features: Vec::new(),
+            label_input: String::new(),
+            center_mz_input: String::new(),
+            ppm_input: "10".to_owned(),
+            rt_input: String::new(),
+            rt_tolerance_input: "0.15".to_owned(),
+            scan_kind: TicTraceKind::Ms1Only,
+            plot_scale: QcPlotScale::RelativePercentMax,
+            run_label_mode: QcRunLabelMode::SampleName,
+            error: None,
+        }
+    }
+}
+
+impl QcState {
+    pub fn add_feature_from_inputs(&mut self) -> Result<(), String> {
+        let center_mz = parse_f64(&self.center_mz_input, "QC feature m/z")?;
+        let ppm = parse_positive_f64(&self.ppm_input, "QC feature ppm")?;
+        let rt = parse_f64(&self.rt_input, "QC feature RT")?;
+        let rt_tolerance = parse_positive_f64(&self.rt_tolerance_input, "QC RT tolerance")?;
+        let mz_range = MzRange::from_center_tolerance(center_mz, Tolerance::PPM(ppm))
+            .ok_or_else(|| "unable to derive a QC feature m/z window".to_owned())?;
+        let query = FeatureQuery::new(mz_range, rt, rt_tolerance)
+            .ok_or_else(|| "QC feature RT tolerance must be > 0".to_owned())?;
+        let label = if self.label_input.trim().is_empty() {
+            query.label()
+        } else {
+            self.label_input.trim().to_owned()
+        };
+        self.features.push(QcFeature {
+            label,
+            query,
+            enabled: true,
+        });
+        self.label_input.clear();
+        self.error = None;
+        Ok(())
+    }
+
+    pub fn add_feature_from_peak(&mut self, mz: f64, rt: f64) -> Result<(), String> {
+        let ppm = parse_positive_f64(&self.ppm_input, "QC feature ppm")?;
+        let rt_tolerance = parse_positive_f64(&self.rt_tolerance_input, "QC RT tolerance")?;
+        let mz_range = MzRange::from_center_tolerance(mz, Tolerance::PPM(ppm))
+            .ok_or_else(|| "unable to derive a QC feature m/z window".to_owned())?;
+        let query = FeatureQuery::new(mz_range, rt, rt_tolerance)
+            .ok_or_else(|| "QC feature RT tolerance must be > 0".to_owned())?;
+        let label = format!("{:.4} @ {:.3}", mz, rt);
+        self.features.push(QcFeature {
+            label,
+            query,
+            enabled: true,
+        });
+        self.center_mz_input = format!("{:.6}", mz);
+        self.rt_input = format!("{:.4}", rt);
+        self.error = None;
+        Ok(())
+    }
+
+    pub fn clear_features(&mut self) {
+        self.features.clear();
+        self.error = None;
+    }
+}
+
+impl FeatureState {
+    pub fn apply_inputs(&mut self) -> Result<(), String> {
+        let center_mz = parse_f64(&self.center_mz_input, "feature m/z")?;
+        let ppm = parse_positive_f64(&self.ppm_input, "feature ppm")?;
+        let rt = parse_f64(&self.rt_input, "feature RT")?;
+        let rt_tolerance = parse_positive_f64(&self.rt_tolerance_input, "feature RT tolerance")?;
+        let mz_range = MzRange::from_center_tolerance(center_mz, Tolerance::PPM(ppm))
+            .ok_or_else(|| "unable to derive a feature m/z window".to_owned())?;
+        let query = FeatureQuery::new(mz_range, rt, rt_tolerance)
+            .ok_or_else(|| "feature RT tolerance must be > 0".to_owned())?;
+        self.active_query = Some(query);
+        self.error = None;
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        self.active_query = None;
+        self.error = None;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PlotDockLayout {
     ChromatogramTop,
@@ -141,9 +333,11 @@ pub(crate) struct RunWorkspace {
     pub run: LoadedRun,
     pub selected_scan_ordinal: usize,
     pub spectrum_zoom: PlotZoomState,
+    pub spectrum_context_peak: Option<(f64, f64)>,
     pub selected_ms2_scan_ordinal: Option<usize>,
     pub ms2_spectrum_zoom: PlotZoomState,
     pub visible: bool,
+    pub include_in_qc: bool,
 }
 
 impl RunWorkspace {
@@ -156,15 +350,18 @@ impl RunWorkspace {
             run,
             selected_scan_ordinal,
             spectrum_zoom: PlotZoomState::default(),
+            spectrum_context_peak: None,
             selected_ms2_scan_ordinal: None,
             ms2_spectrum_zoom: PlotZoomState::default(),
             visible: true,
+            include_in_qc: true,
         }
     }
 
     fn set_selected_scan(&mut self, ordinal: usize) {
         if self.selected_scan_ordinal != ordinal {
             self.spectrum_zoom = PlotZoomState::default();
+            self.spectrum_context_peak = None;
             self.selected_ms2_scan_ordinal = None;
             self.ms2_spectrum_zoom = PlotZoomState::default();
         }
@@ -193,6 +390,12 @@ pub struct LcmsViewerApp {
     ms2_match_ppm_input: String,
     chromatogram_zoom: PlotZoomState,
     xic_state: XicState,
+    feature_state: FeatureState,
+    qc_state: QcState,
+    show_feature_panel: bool,
+    main_view_tab: MainViewTab,
+    analysis_tab: AnalysisTab,
+    analysis_detached: bool,
     show_ms2_panel: bool,
     dock_layout: PlotDockLayout,
     chromatogram_detached: bool,
@@ -215,6 +418,12 @@ impl LcmsViewerApp {
             ms2_match_ppm_input: "20".to_owned(),
             chromatogram_zoom: PlotZoomState::default(),
             xic_state: XicState::default(),
+            feature_state: FeatureState::default(),
+            qc_state: QcState::default(),
+            show_feature_panel: true,
+            main_view_tab: MainViewTab::Viewer,
+            analysis_tab: AnalysisTab::FeatureReport,
+            analysis_detached: false,
             show_ms2_panel: true,
             dock_layout: PlotDockLayout::ChromatogramTop,
             chromatogram_detached: false,
@@ -222,7 +431,6 @@ impl LcmsViewerApp {
         };
 
         let sample_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/example.mzML");
-        app.load_path_input = sample_path.display().to_string();
         if let Err(error) = app.try_add_run_from_path(sample_path) {
             app.load_error = Some(error);
         }
@@ -270,6 +478,7 @@ impl LcmsViewerApp {
 
         if loaded_any {
             self.chromatogram_zoom = PlotZoomState::default();
+            self.load_path_input.clear();
         }
     }
 }
@@ -308,7 +517,7 @@ impl eframe::App for LcmsViewerApp {
                 let response = ui.add(
                     egui::TextEdit::multiline(&mut self.load_path_input)
                         .desired_width(420.0)
-                        .desired_rows(2)
+                        .desired_rows(1)
                         .hint_text("One .mzML path per line"),
                 );
                 let enter_pressed =
@@ -318,6 +527,20 @@ impl eframe::App for LcmsViewerApp {
                 }
                 if ui.button("Browse").clicked() {
                     self.file_dialog.pick_multiple();
+                }
+                ui.separator();
+                ui.label("View:");
+                ui.selectable_value(
+                    &mut self.main_view_tab,
+                    MainViewTab::Viewer,
+                    MainViewTab::Viewer.label(),
+                );
+                if self.show_feature_panel {
+                    ui.selectable_value(
+                        &mut self.main_view_tab,
+                        MainViewTab::Analysis,
+                        MainViewTab::Analysis.label(),
+                    );
                 }
                 ui.separator();
                 ui.label("Layout:");
@@ -344,6 +567,8 @@ impl eframe::App for LcmsViewerApp {
                 ui.checkbox(&mut self.chromatogram_detached, "Detach chromatogram");
                 ui.checkbox(&mut self.spectrum_detached, "Detach spectrum");
                 ui.checkbox(&mut self.show_ms2_panel, "MS2 panel");
+                ui.checkbox(&mut self.show_feature_panel, "Analysis panel");
+                ui.checkbox(&mut self.analysis_detached, "Detach analysis");
                 ui.checkbox(&mut self.show_peak_labels, "Peak labels");
                 ui.label("MS2 ppm:");
                 ui.add(
@@ -391,7 +616,7 @@ impl eframe::App for LcmsViewerApp {
             self.active_run_index = self.runs.len().saturating_sub(1);
         }
 
-        if self.show_ms2_panel {
+        if self.show_ms2_panel && self.main_view_tab == MainViewTab::Viewer {
             egui::SidePanel::right("ms2_panel")
                 .resizable(true)
                 .default_width(430.0)
@@ -411,22 +636,66 @@ impl eframe::App for LcmsViewerApp {
                 });
         }
 
-        show_plot_workspace(
-            ctx,
-            &mut self.runs,
-            &mut self.active_run_index,
-            &mut self.chromatogram_mode,
-            &mut self.tic_trace_kind,
-            self.run_display_mode,
-            self.show_grid,
-            self.show_peak_labels,
-            ms2_match_tolerance,
-            &mut self.chromatogram_zoom,
-            &mut self.xic_state,
-            self.dock_layout,
-            &mut self.chromatogram_detached,
-            &mut self.spectrum_detached,
-        );
+        if self.show_feature_panel && self.analysis_detached {
+            egui::Window::new("Analysis")
+                .id(egui::Id::new("analysis_window"))
+                .resizable(true)
+                .default_size([980.0, 360.0])
+                .open(&mut self.analysis_detached)
+                .show(ctx, |ui| {
+                    panels::analysis_panel(
+                        ui,
+                        &self.runs,
+                        self.active_run_index,
+                        &mut self.analysis_tab,
+                        &mut self.feature_state,
+                        &mut self.qc_state,
+                        self.show_grid,
+                    );
+                });
+        }
+
+        match self.main_view_tab {
+            MainViewTab::Viewer => show_plot_workspace(
+                ctx,
+                &mut self.runs,
+                &mut self.active_run_index,
+                &mut self.chromatogram_mode,
+                &mut self.tic_trace_kind,
+                self.run_display_mode,
+                self.show_grid,
+                self.show_peak_labels,
+                ms2_match_tolerance,
+                &mut self.chromatogram_zoom,
+                &mut self.xic_state,
+                &mut self.qc_state,
+                &mut self.show_ms2_panel,
+                self.dock_layout,
+                &mut self.chromatogram_detached,
+                &mut self.spectrum_detached,
+            ),
+            MainViewTab::Analysis => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if self.show_feature_panel && !self.analysis_detached {
+                        panels::analysis_panel(
+                            ui,
+                            &self.runs,
+                            self.active_run_index,
+                            &mut self.analysis_tab,
+                            &mut self.feature_state,
+                            &mut self.qc_state,
+                            self.show_grid,
+                        );
+                    } else if self.show_feature_panel && self.analysis_detached {
+                        ui.heading("Analysis Detached");
+                        ui.label("Use the detached Analysis window.");
+                    } else {
+                        ui.heading("Analysis Hidden");
+                        ui.label("Enable `Analysis panel` in the toolbar to show analysis tabs.");
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -442,6 +711,8 @@ fn show_plot_workspace(
     ms2_match_tolerance: Option<Tolerance>,
     chromatogram_zoom: &mut PlotZoomState,
     xic_state: &mut XicState,
+    qc_state: &mut QcState,
+    show_ms2_panel: &mut bool,
     dock_layout: PlotDockLayout,
     chromatogram_detached: &mut bool,
     spectrum_detached: &mut bool,
@@ -459,6 +730,8 @@ fn show_plot_workspace(
             ms2_match_tolerance,
             chromatogram_zoom,
             xic_state,
+            qc_state,
+            show_ms2_panel,
             dock_layout,
         ),
         (false, true) => {
@@ -490,6 +763,8 @@ fn show_plot_workspace(
                         show_peak_labels,
                         ms2_match_tolerance,
                         xic_state,
+                        qc_state,
+                        show_ms2_panel,
                     );
                 }
             });
@@ -544,6 +819,8 @@ fn show_plot_workspace(
                         show_peak_labels,
                         ms2_match_tolerance,
                         xic_state,
+                        qc_state,
+                        show_ms2_panel,
                     );
                 }
             });
@@ -562,6 +839,8 @@ fn show_split_workspace(
     ms2_match_tolerance: Option<Tolerance>,
     chromatogram_zoom: &mut PlotZoomState,
     xic_state: &mut XicState,
+    qc_state: &mut QcState,
+    show_ms2_panel: &mut bool,
     dock_layout: PlotDockLayout,
 ) {
     match dock_layout {
@@ -596,6 +875,8 @@ fn show_split_workspace(
                         show_peak_labels,
                         ms2_match_tolerance,
                         xic_state,
+                        qc_state,
+                        show_ms2_panel,
                     );
                 }
             });
@@ -631,6 +912,8 @@ fn show_split_workspace(
                         show_peak_labels,
                         ms2_match_tolerance,
                         xic_state,
+                        qc_state,
+                        show_ms2_panel,
                     );
                 }
             });
@@ -666,6 +949,8 @@ fn show_split_workspace(
                         show_peak_labels,
                         ms2_match_tolerance,
                         xic_state,
+                        qc_state,
+                        show_ms2_panel,
                     );
                 }
             });
@@ -701,6 +986,8 @@ fn show_split_workspace(
                         show_peak_labels,
                         ms2_match_tolerance,
                         xic_state,
+                        qc_state,
+                        show_ms2_panel,
                     );
                 }
             });
